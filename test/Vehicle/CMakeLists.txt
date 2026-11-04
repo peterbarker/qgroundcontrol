@@ -40,6 +40,7 @@ add_qgc_test_suites(
     InitialConnectTest
     InitialConnectPeripheralStartupTest
     MAVLinkLogManagerTest
+    MavCommandOpaqueIdTest
     MavCommandQueueReentrancyTest
     MessageIntervalManagerTest
     MultiVehicleManagerTest
