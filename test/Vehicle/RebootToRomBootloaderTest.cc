@@ -215,7 +215,8 @@ void RebootToRomBootloaderTest::_apmArmedBeforeAckDoesNotFallBack()
         0,   // progress
         0,   // result_param2
         0,   // target_system
-        0);  // target_component
+        0,   // target_component
+        0);  // command_opaque_id
     mockLink()->respondWithMavlinkMessage(ack);
     _waitForRebootAcked();
     verifyExpectedLogMessage();

@@ -467,7 +467,8 @@ void APMSensorsComponentController::nextClicked()
             0,  // progress
             0,  // result_param2
             0,  // target_system
-            0   // target_component
+            0,  // target_component
+            0   // command_opaque_id
         );
 
         (void) _vehicle->sendMessageOnLinkThreadSafe(sharedLink.get(), msg);

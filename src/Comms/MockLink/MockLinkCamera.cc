@@ -915,7 +915,8 @@ void MockLinkCamera::_sendCommandAck(uint8_t compId, uint16_t command, uint8_t r
         0,   // progress
         0,   // result_param2
         0,   // target_system
-        0);  // target_component
+        0,   // target_component
+        0);  // command_opaque_id
     _mockLink->respondWithMavlinkMessage(msg);
 
     QString commandName = MissionCommandTree::instance()->rawName(static_cast<MAV_CMD>(command));

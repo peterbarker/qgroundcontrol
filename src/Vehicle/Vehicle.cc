@@ -2508,7 +2508,8 @@ void Vehicle::startCalibration(QGCMAVLink::CalibrationType calType)
         defaultComponentId(),           // target component
         MAV_CMD_PREFLIGHT_CALIBRATION,  // command id
         0,                              // 0=first transmission of command
-        param1, param2, param3, param4, param5, param6, param7);
+        param1, param2, param3, param4, param5, param6, param7,
+        0);                             // command_opaque_id
     sendMessageOnLinkThreadSafe(sharedLink.get(), msg);
 }
 
