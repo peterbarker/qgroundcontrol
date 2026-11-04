@@ -1388,6 +1388,7 @@ void MockLink::_updateIncomingMessageCounts(const mavlink_message_t& msg)
         _receivedMavCommandCountMap[command]++;
         _receivedMavCommandByCompCountMap[command][request.target_component]++;
         _lastReceivedMavCommandMap[command] = msg;
+        _receivedCommandOpaqueIdMap[command].append(request.command_opaque_id);
     };
 
     if (msg.msgid == MAVLINK_MSG_ID_COMMAND_LONG) {
@@ -2315,8 +2316,8 @@ void MockLink::_handleInProgressCommandLong(const mavlink_command_long_t& reques
         1,  // progress
         0,  // result_param2
         0,  // target_system
-        0   // target_component
-    );
+        0,  // target_component
+        _ackCommandOpaqueId(request.command_opaque_id));
     respondWithMavlinkMessage(commandAck);
 
     if (request.command != MockLink::MAV_CMD_MOCKLINK_RESULT_IN_PROGRESS_NO_ACK) {
@@ -2325,8 +2326,8 @@ void MockLink::_handleInProgressCommandLong(const mavlink_command_long_t& reques
             0,  // progress
             0,  // result_param2
             0,  // target_system
-            0   // target_component
-        );
+            0,  // target_component
+            _ackCommandOpaqueId(request.command_opaque_id));
         respondWithMavlinkMessage(commandAck);
     }
 }
@@ -2562,8 +2563,8 @@ void MockLink::_handleCommandLong(const mavlink_message_t& msg)
         0,  // progress
         0,  // result_param2
         0,  // target_system
-        0   // target_component
-    );
+        0,  // target_component
+        _ackCommandOpaqueId(request.command_opaque_id));
     respondWithMavlinkMessage(commandAck);
 }
 
@@ -2611,12 +2612,12 @@ void MockLink::_handleCommandInt(const mavlink_message_t& msg)
         0,  // progress
         0,  // result_param2
         0,  // target_system
-        0   // target_component
-    );
+        0,  // target_component
+        _ackCommandOpaqueId(request.command_opaque_id));
     respondWithMavlinkMessage(commandAck);
 }
 
-void MockLink::sendUnexpectedCommandAck(MAV_CMD command, MAV_RESULT ackResult)
+void MockLink::sendUnexpectedCommandAck(MAV_CMD command, MAV_RESULT ackResult, uint32_t commandOpaqueId)
 {
     mavlink_message_t commandAck{};
     (void) mavlink_msg_command_ack_pack_chan(
@@ -2624,8 +2625,8 @@ void MockLink::sendUnexpectedCommandAck(MAV_CMD command, MAV_RESULT ackResult)
         0,  // progress
         0,  // result_param2
         0,  // target_system
-        0   // target_component
-    );
+        0,  // target_component
+        commandOpaqueId);
     respondWithMavlinkMessage(commandAck);
 }
 
