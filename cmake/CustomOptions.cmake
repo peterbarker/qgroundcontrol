@@ -159,11 +159,11 @@ option(QGC_ENABLE_FFMPEG_VIDEO "Enable the experimental FFmpeg video backend (de
 # ============================================================================
 
 set(QGC_MAVLINK_GIT_REPO
-    "https://github.com/mavlink/mavlink.git"
+    "https://github.com/peterbarker/mavlink.git"
     CACHE STRING "MAVLink repository URL"
 )
 include("${CMAKE_CURRENT_LIST_DIR}/modules/MavlinkGitTag.cmake")
-qgc_set_mavlink_git_tag_default("4e2d89b80930fcf03b5f55b50adffa43547e1157")
+qgc_set_mavlink_git_tag_default("380af1bdc17ccff2d5ed5073461c7227020ec211")
 set(QGC_MAVLINK_DIALECT
     "all"
     CACHE STRING "MAVLink dialect"
