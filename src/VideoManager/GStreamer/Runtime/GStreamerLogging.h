@@ -1,9 +1,11 @@
 #pragma once
 
-#include <gst/gst.h>
 #include <optional>
 
+#include <gst/gst.h>
+
 namespace GStreamer {
+
 void redirectGLibLogging();
 
 /// Whether GStreamer warned, through the GLib log redirectGLibLogging() installs, that its gst-plugin-scanner helper
@@ -18,9 +20,10 @@ void resetExternalPluginLoaderFailed();
 bool nativeDebugLogRequested();
 
 // Unless nativeDebugLogRequested(), replace gst's default log function with qtGstLog. Then apply @p level, the
-// persisted gstDebugLevel setting, else that setting's default (disabled), unless GST_DEBUG is set.
+// persisted gstDebugLevel setting, else that setting's default (disabled), unless GST_DEBUG is set. Also before
+// gst_init(), which then logs through qtGstLog at that level from its first line.
 void configureDebugLogging(std::optional<int> level = std::nullopt);
 
-void qtGstLog(GstDebugCategory* category, GstDebugLevel level, const gchar* file, const gchar* function, gint line,
-              GObject* object, GstDebugMessage* message, gpointer data);
+void qtGstLog(GstDebugCategory* category, GstDebugLevel level, const gchar* file, const gchar* function, gint line, GObject* object, GstDebugMessage* message, gpointer data);
+
 }  // namespace GStreamer

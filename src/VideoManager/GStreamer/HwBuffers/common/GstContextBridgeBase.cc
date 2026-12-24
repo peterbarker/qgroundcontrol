@@ -1,23 +1,19 @@
 #include "GstContextBridgeBase.h"
 
-#if defined(QGC_HAS_ANY_GPU_PATH)
+#include <utility>
 
 #include <glib.h>
 
+#include <QtCore/QCoreApplication>
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QMutexLocker>
 
-const char* GstContextBridgeBase::matchContextType(const char* type) const
+#include "HwBuffers.h"
+
+void GstContextBridgeBase::WeakRefDeleter::operator()(GWeakRef* ref) const noexcept
 {
-    if (!type) {
-        return nullptr;
-    }
-    for (const char* const known : _contextTypes) {
-        if (g_strcmp0(type, known) == 0) {
-            return known;
-        }
-    }
-    return nullptr;
+    g_weak_ref_clear(ref);
+    delete ref;
 }
 
 bool GstContextBridgeBase::primeIfNeededLocked()
@@ -30,7 +26,55 @@ bool GstContextBridgeBase::primeIfNeededLocked()
     }
     _primeAttempted = true;
     _primed = primeLocked();
+    if (_primed) {
+        _deviceLost.store(false, std::memory_order_release);
+    }
     return _primed;
+}
+
+void GstContextBridgeBase::rememberServedLocked(GstElement* topLevelBin, std::vector<GStreamer::GstElementPtr>& released)
+{
+    if (!_served) {
+        _served = std::make_unique<WeakRefs>();
+    }
+    bool known = false;
+    std::erase_if(*_served, [&](const auto& ref) {
+        GStreamer::GstElementPtr bin = GStreamer::adoptElement(GST_ELEMENT(g_weak_ref_get(ref.get())));
+        if (!bin) {
+            return true;
+        }
+        known = known || (bin.get() == topLevelBin);
+        released.push_back(std::move(bin));
+        return false;
+    });
+    if (!known) {
+        GWeakRef* const ref = new GWeakRef;
+        g_weak_ref_init(ref, topLevelBin);
+        _served->emplace_back(ref);
+    }
+}
+
+std::vector<GStreamer::GstElementPtr> GstContextBridgeBase::takeServedLocked()
+{
+    std::vector<GStreamer::GstElementPtr> bins;
+    if (const std::unique_ptr<WeakRefs> served = std::move(_served)) {
+        for (const auto& ref : *served) {
+            if (GstElement* const bin = GST_ELEMENT(g_weak_ref_get(ref.get()))) {
+                bins.push_back(GStreamer::adoptElement(bin));
+            }
+        }
+    }
+    return bins;
+}
+
+void GstContextBridgeBase::noteDeviceRemoved()
+{
+    _deviceLost.store(true, std::memory_order_release);
+    // The device may notify with its own locks held, on a thread it joins when it is disposed: nothing is dropped,
+    // and no bridge's mutex taken, before the GUI thread gets to it.
+    if (QCoreApplication* const app = QCoreApplication::instance()) {
+        (void) QMetaObject::invokeMethod(app, [] { HwBuffers::onGraphicsDeviceRemoved(); }, Qt::QueuedConnection);
+    }
 }
 
 GStreamer::GstContextPtr GstContextBridgeBase::makeContext(const char* contextType)
@@ -38,9 +82,6 @@ GStreamer::GstContextPtr GstContextBridgeBase::makeContext(const char* contextTy
     GStreamer::GstObjectPtr object;
     {
         QMutexLocker lock(&_mutex);
-        if (!primeIfNeededLocked()) {
-            return nullptr;
-        }
         object = GStreamer::adoptObject(refObject(contextType));
     }
     if (!object) {
@@ -50,55 +91,23 @@ GStreamer::GstContextPtr GstContextBridgeBase::makeContext(const char* contextTy
     return GStreamer::adoptContext(buildContext(contextType, object.get()));
 }
 
-GstBusSyncReply GstContextBridgeBase::handleSyncMessage(GstMessage* message)
+void GstContextBridgeBase::provideContexts(GstElement* pipeline)
 {
-    if (GST_MESSAGE_TYPE(message) != GST_MESSAGE_NEED_CONTEXT) {
-        return GST_BUS_PASS;
+    // Released without the mutex.
+    std::vector<GStreamer::GstElementPtr> released;
+    {
+        QMutexLocker lock(&_mutex);
+        if (!primeIfNeededLocked()) {
+            return;
+        }
+        rememberServedLocked(pipeline, released);
     }
-    const gchar* contextType = nullptr;
-    if (!gst_message_parse_context_type(message, &contextType)) {
-        return GST_BUS_PASS;
+    for (const char* const contextType : _contextTypes) {
+        if (const GStreamer::GstContextPtr context = makeContext(contextType)) {
+            gst_element_set_context(pipeline, context.get());
+            qCDebug(category()) << "Provided" << _apiName << contextType << "context to" << GST_ELEMENT_NAME(pipeline);
+        }
     }
-    const char* matched = matchContextType(contextType);
-    if (!matched) {
-        return GST_BUS_PASS;
-    }
-    GstElement* element = GST_ELEMENT(GST_MESSAGE_SRC(message));
-    if (!element) {
-        return GST_BUS_PASS;
-    }
-
-    const GStreamer::GstContextPtr context = makeContext(matched);
-    if (!context) {
-        return GST_BUS_PASS;
-    }
-    gst_element_set_context(element, context.get());
-    qCDebug(category()) << "Provided" << _apiName << matched << "context to" << GST_ELEMENT_NAME(element);
-    // `element` is borrowed from the message, so the message must outlive its last use.
-    gst_message_unref(message);
-    return GST_BUS_DROP;
-}
-
-bool GstContextBridgeBase::answerContextQuery(GstQuery* query)
-{
-    if (!query || GST_QUERY_TYPE(query) != GST_QUERY_CONTEXT) {
-        return false;
-    }
-    const gchar* contextType = nullptr;
-    if (!gst_query_parse_context_type(query, &contextType)) {
-        return false;
-    }
-    const char* matched = matchContextType(contextType);
-    if (!matched) {
-        return false;
-    }
-
-    const GStreamer::GstContextPtr context = makeContext(matched);
-    if (!context) {
-        return false;
-    }
-    gst_query_set_context(query, context.get());
-    return true;
 }
 
 bool GstContextBridgeBase::prime()
@@ -107,24 +116,17 @@ bool GstContextBridgeBase::prime()
     return primeIfNeededLocked();
 }
 
-void GstContextBridgeBase::reset()
+std::vector<GStreamer::GstElementPtr> GstContextBridgeBase::reset()
 {
     QMutexLocker lock(&_mutex);
+    // Under the lock that drops the objects: a bin served on another thread is either among these, or primes anew.
+    // The caller drops the refs, without the mutex.
+    std::vector<GStreamer::GstElementPtr> served = takeServedLocked();
     clearLocked();
     _primed = false;
     _primeAttempted = false;
-    _failedPrimes = 0;
     qCDebug(category()) << _apiName << "bridge reset";
-}
-
-void GstContextBridgeBase::rearm()
-{
-    QMutexLocker lock(&_mutex);
-    if (!_primed && _primeAttempted && (_failedPrimes > kMaxPrimeRetries)) {
-        _primeAttempted = false;
-        _failedPrimes = 0;
-        qCDebug(category()) << _apiName << "bridge rearmed after exhausting its prime retries";
-    }
+    return served;
 }
 
 bool GstContextBridgeBase::retryLater() noexcept
@@ -132,15 +134,3 @@ bool GstContextBridgeBase::retryLater() noexcept
     _primeAttempted = false;
     return false;
 }
-
-bool GstContextBridgeBase::retryWithinBudget() noexcept
-{
-    ++_failedPrimes;
-    if (_failedPrimes <= kMaxPrimeRetries) {
-        _primeAttempted = false;
-        return true;
-    }
-    return false;
-}
-
-#endif  // QGC_HAS_ANY_GPU_PATH

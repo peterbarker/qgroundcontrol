@@ -16,7 +16,7 @@ PLATFORM_LABELS: dict[str, str] = {
     "debian": "Debian/Ubuntu (apt-get)",
     "fedora": "Fedora/RHEL (dnf)",
     "arch": "Arch Linux (pacman)",
-    "macos": "macOS (Homebrew)",
+    "macos": "macOS (downloads)",
     "windows": "Windows (installers)",
 }
 _BUILD_TOOLS_NOTE = "Also syncs tools/pyproject.toml's locked `build` group (CMake, Ninja, just)."
@@ -28,10 +28,10 @@ def _list_notes(platform: str) -> list[str]:
     if platform in ("fedora", "arch"):
         return [_BUILD_TOOLS_NOTE]
     if platform == "macos":
-        return ["GStreamer: the official framework packages, falling back to QGC's S3 mirror"]
+        return [f"No packages: installs the pinned ccache into tools/.venv. {_BUILD_TOOLS_NOTE}"]
     return [
-        "No packages: installs GStreamer (unless --skip-gstreamer), and Visual Studio Build Tools"
-        " (--msvc), NSIS (--nsis) and the Vulkan SDK (--vulkan) on request"
+        "No packages: installs Visual Studio Build Tools (--msvc), NSIS (--nsis) and the Vulkan SDK"
+        " (--vulkan) on request"
     ]
 
 
@@ -40,9 +40,6 @@ def print_packages(platform: str, category: str | None = None) -> None:
     if not PACKAGE_TABLES.get(platform):
         _c.log_error(f"--print-packages not supported for {platform}")
         sys.exit(1)
-    if platform == "macos" and category:
-        _c.log_warn(f"--category {category} ignored for macos (no categorized package list)")
-        category = None
     print(" ".join(get_packages(platform, category)))
 
 
@@ -72,7 +69,9 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
 Platforms:
 {platforms}
 
-Categories (Linux only):
+Categories (Linux only; the default is every one up to misc):
+  build       The default set without packaging and debugging tools, and with CMake, Ninja and
+              ccache in tools/.venv only; what `just deps` installs
   core        Build tools (cmake, ninja, git, etc.)
   qt          Qt6 development libraries
   gstreamer   GStreamer multimedia
@@ -108,9 +107,6 @@ Examples:
         help="Print space-separated package list (machine-readable, for CI caching)",
     )
     parser.add_argument("--category", help="Install only specific category (Linux only)")
-    parser.add_argument(
-        "--skip-gstreamer", action="store_true", help="Skip GStreamer installation (Windows only)"
-    )
     parser.add_argument("--vulkan", action="store_true", help="Install Vulkan SDK (Windows only)")
     parser.add_argument(
         "--msvc",
@@ -167,7 +163,6 @@ def main(argv: list[str] | None = None) -> int:
     elif platform == "windows":
         success = install_windows(
             dry_run=args.dry_run,
-            skip_gstreamer=args.skip_gstreamer,
             vulkan=args.vulkan,
             msvc=args.msvc or args.msvc_arm64,
             msvc_arm64=args.msvc_arm64,

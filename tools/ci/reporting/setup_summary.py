@@ -24,6 +24,7 @@ from common.build_config import get_build_config_value
 from common.gh_actions import parse_bool, parse_csv_list, write_step_summary
 from common.markdown import code_span, summary_section
 from common.proc import run_captured
+from common.tool_version import uv_lock_version
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -49,7 +50,6 @@ STEP_LABELS = {
     "plan": "Plan build setup",
     "free-disk-space": "Free disk space (Linux)",
     "python": "Set up Python",
-    "cmake": "Install CMake and Ninja",
     "java": "Setup Java Environment",
     "gradle": "Setup Gradle (Android)",
     "cache": "Setup caching",
@@ -59,7 +59,6 @@ STEP_LABELS = {
     "qt-ios": "Install Qt for iOS",
     "msvc": "Setup MSVC environment (Windows desktop)",
     "rust-linker": "Fix Rust linker resolution (Windows ARM64 native)",
-    "android": "Setup Android Environment",
     "android-sdk": "Install Android SDK / NDK / Tools",
     "qt-android-arm64": "Install Qt for Android (arm64_v8a)",
     "qt-android-armv7": "Install Qt for Android (armv7)",
@@ -218,7 +217,7 @@ def setup_facts(env: Mapping[str, str], host: Host | None = None) -> list[tuple[
         *((label, QT_SOURCES.get(get(name), get(name))) for name, label in EXTRA_QT),
         (
             "CMake",
-            f"{get('CMAKE_VERSION')}, Ninja {get('NINJA_VERSION')}" if get("CMAKE_VERSION") else "",
+            f"{uv_lock_version('cmake')}, Ninja {uv_lock_version('ninja')}",
         ),
         ("Compiler", code_span(compiler) if compiler else ""),
         (
@@ -235,10 +234,12 @@ def setup_facts(env: Mapping[str, str], host: Host | None = None) -> list[tuple[
             BACKENDS.get(get("QGC_ACTIONS_CACHE_BACKEND"), get("QGC_ACTIONS_CACHE_BACKEND")),
         ),
     ]
+    # cache_plan.py sets CCACHE_DISABLE only for a release tag, which restores and saves neither.
+    uncached = "off: release tag" if get("CCACHE_DISABLE") else ""
     ccache_key = ""
     ccache_fallback = ""
-    if get("QGC_COMPILER_CACHE_TOOL") == "sccache":
-        compiler_cache = "sccache reads S3 directly (no archive)"
+    if uncached:
+        compiler_cache = uncached
     else:
         compiler_cache = f"ccache {restore_result(get('COMPILER_CACHE'))}"
         if get("COMPILER_CACHE") != "artifact" and get("QGC_CCACHE_KEY"):
@@ -249,13 +250,16 @@ def setup_facts(env: Mapping[str, str], host: Host | None = None) -> list[tuple[
         ("Compiler cache", compiler_cache),
         ("ccache primary key", ccache_key),
         ("ccache restored key", ccache_fallback),
-        ("moc cache", restore_result(get("MOC_CACHE"))),
+        ("moc cache", uncached or restore_result(get("MOC_CACHE"))),
         ("moc restored key", fallback_key(get("MOC_CACHE"), get("MOC_CACHE_KEY"))),
         ("CPM sources", restore_result(get("CPM_CACHE"))),
         ("GStreamer SDK", restore_result(get("GSTREAMER_CACHE")) if get("GSTREAMER_MODE") else ""),
         (
             "Build cache saves",
-            "after a successful build" if parse_bool(saves) else "restore only" if saves else "",
+            uncached
+            or (
+                "after a successful build" if parse_bool(saves) else "restore only" if saves else ""
+            ),
         ),
     ]
     return facts

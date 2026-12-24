@@ -3,8 +3,8 @@
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QStringList>
 
-#include "QGCCommandLineParser.h"
 #include "UnitTest.h"
+#include "UnitTestEntryPoint.h"
 
 Q_DECLARE_LOGGING_CATEGORY(UnitTestListLog)
 
@@ -20,23 +20,10 @@ constexpr int kStressIterations = 20;
 /// @param labelFilter Optional label filter (empty = run all matching tests)
 /// @param shard Optional shard of each test's functions to run (default = all functions)
 /// @return 0 on success, negative number indicating failure count
-int runTests(const QStringList& unitTests = QStringList(), int iterations = 1, const QString& outputFile = QString(),
-             TestLabels labelFilter = TestLabels(), TestShard shard = {});
+int runTests(const QStringList& unitTests = QStringList(), int iterations = 1, const QString& outputFile = QString(), const QStringList& labelFilter = {}, TestShard shard = {});
 
-/// Runs only the lightweight (pure-logic) subset registered via
-/// UT_REGISTER_TEST_LIGHTWEIGHT. Intended to be called from an entry point that has
-/// constructed a bare QCoreApplication instead of the full QGCApplication, so pure-logic
-/// tests skip QML-engine/plugin startup. If @a unitTests is non-empty, any name in it that
-/// is NOT a registered lightweight test is rejected (those must run on the full-app path).
-/// @return 0 on success, negative number indicating failure count
-int runLightweightTests(const QStringList& unitTests = QStringList(), int iterations = 1,
-                        const QString& outputFile = QString(), TestLabels labelFilter = TestLabels());
-
-/// Returns list of all registered test names
-QStringList registeredTestNames();
-
-/// Returns list of registered test names matching label filter
-QStringList registeredTestNames(TestLabels labelFilter);
+/// Returns the names of the registered tests, limited to those with any of the labels when there are some
+QStringList registeredTestNames(const QStringList& labelFilter = {});
 
 /// Returns total number of registered tests
 int registeredTestCount();
@@ -51,9 +38,6 @@ bool isTestRegistered(const QString& testName);
 /// @return List of invalid test names (empty if all valid)
 QStringList validateTestNames(const QStringList& testNames);
 
-/// Handle all test-related command line options (--list-tests, --unittest, etc.)
-/// @param args Parsed command line arguments
-/// @return 0 on success, negative number indicating failure count
-int handleTestOptions(const QGCCommandLineParser::CommandLineParseResult& args);
+// The entry points called by main.cc are declared in UnitTestEntryPoint.h.
 
 }  // namespace QGCUnitTest

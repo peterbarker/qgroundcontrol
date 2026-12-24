@@ -1,18 +1,19 @@
 # Unified pkg-config env management for GStreamer discovery — single mutator
 # for PKG_CONFIG_PATH / PKG_CONFIG_LIBDIR / --dont-define-prefix, used by the
 # platform discovery functions: platform/Linux.cmake (system-augment) and
-# platform/{Windows,MacOS,Android}.cmake (SDK lock-in) — and the pkg-config
-# lookup of macOS hosts (_qgc_gst_find_apple_pkg_config).
+# platform/{Windows,MacOS,Android}.cmake (SDK lock-in).
 #
 # The pkg-config state discovery derives is scoped to the GStreamer subtree, whose
-# later probes (HwBuffers' gstreamer-{cuda,vulkan,d3d*}-1.0) need the same SDK view:
+# later probes (HwBuffers' gstreamer-d3d*-1.0) need the same SDK view:
 # PKG_CONFIG_EXECUTABLE, PKG_CONFIG_USE_CMAKE_PREFIX_PATH and the derived PKG_CONFIG_ARGN flags are normal variables of
 # the calling directory, never written to the cache, and the environment is restored
 # by qgc_gst_restore_pkgconfig_env once that subtree is configured.
 
 include_guard(GLOBAL)
 
+include("${CMAKE_CURRENT_LIST_DIR}/Layout.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/Platform.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../modules/ApplePkgConfig.cmake")
 
 # _qgc_gst_save_pkgconfig_env()
 # Records the PKG_CONFIG_PATH / PKG_CONFIG_LIBDIR environment before discovery first changes it.
@@ -44,7 +45,7 @@ endfunction()
 #                        Homebrew) ahead of the SDK. System .pc files invisible.
 # MODE SYSTEM_AUGMENT  — prepend <libdirs> to PKG_CONFIG_PATH so SDK .pc files
 #                        win but system glib/gobject .pc files stay discoverable.
-#                        Used by Linux distro-installed GStreamer.
+#                        Used for a Linux GStreamer_ROOT_DIR (platform/Linux.cmake).
 # PKG_CONFIG_EXECUTABLE / PKG_CONFIG_ARGN / PKG_CONFIG_USE_CMAKE_PREFIX_PATH are set as normal variables in the caller's
 # scope.
 # cmakelang reads set(ENV{<name>}) as a variable name.
@@ -97,6 +98,46 @@ function(qgc_gst_apply_pkgconfig_env)
     endif()
 endfunction()
 
+# _qgc_gst_return_pkgconfig()
+# Returns from a discovery function with the pkg-config variables FindPkgConfig reads (qgc_gst_apply_pkgconfig_env) set in
+# the caller's scope.
+# cmake-lint: disable=E1121
+macro(_qgc_gst_return_pkgconfig)
+    return(PROPAGATE PKG_CONFIG_EXECUTABLE PKG_CONFIG_ARGN PKG_CONFIG_USE_CMAKE_PREFIX_PATH)
+endmacro()
+
+# _qgc_gst_foreign_module_dir(<module> <out_var>)
+# For a GStreamer <module> ("gstreamer-...", with or without a version) that pkg-config found: sets <out_var> to the
+# directory of its .pc file when that is none of the SDK's (the layout's PKGCONFIG_DIRS), so the module is part of
+# another GStreamer. Empty otherwise: the module is the SDK's, discovery named no directories (a locked SDK, where
+# pkg-config sees nothing else, or the system's GStreamer), or the module is not GStreamer's.
+function(_qgc_gst_foreign_module_dir module out_var)
+    set(${out_var}
+        ""
+        PARENT_SCOPE
+    )
+    qgc_gst_layout_get(PKGCONFIG_DIRS _sdk_dirs)
+    string(REGEX REPLACE "[<>=].*$" "" _name "${module}")
+    if(NOT _sdk_dirs OR NOT _name MATCHES "^gstreamer-")
+        return()
+    endif()
+    pkg_get_variable(_module_dir "${_name}" pcfiledir)
+    if(NOT _module_dir)
+        return()
+    endif()
+    get_filename_component(_real_module_dir "${_module_dir}" REALPATH)
+    foreach(_sdk_dir IN LISTS _sdk_dirs)
+        get_filename_component(_sdk_dir "${_sdk_dir}" REALPATH)
+        if(_real_module_dir STREQUAL _sdk_dir)
+            return()
+        endif()
+    endforeach()
+    set(${out_var}
+        "${_module_dir}"
+        PARENT_SCOPE
+    )
+endfunction()
+
 # qgc_gst_restore_pkgconfig_env()
 # Restores the PKG_CONFIG_PATH / PKG_CONFIG_LIBDIR environment qgc_gst_apply_pkgconfig_env found.
 # cmakelang reads set(ENV{<name>}) as a variable name.
@@ -115,33 +156,4 @@ function(qgc_gst_restore_pkgconfig_env)
         endif()
     endforeach()
     set_property(GLOBAL PROPERTY _QGC_GST_PKG_CONFIG_ENV_SAVED FALSE)
-endfunction()
-
-# Sets the cache entry <out_var> to a pkg-config executable, preferring Homebrew's; an existing entry is kept.
-function(_qgc_gst_find_apple_pkg_config out_var)
-    if(DEFINED CACHE{${out_var}} AND EXISTS "$CACHE{${out_var}}")
-        return()
-    endif()
-    find_program(
-        _qgc_pkg_config
-        NAMES pkg-config pkgconf
-        PATHS /opt/homebrew/bin /usr/local/bin
-        NO_DEFAULT_PATH
-    )
-    if(NOT _qgc_pkg_config)
-        find_program(_qgc_pkg_config NAMES pkg-config pkgconf)
-    endif()
-    if(NOT _qgc_pkg_config)
-        message(
-            FATAL_ERROR
-                "Could not find pkg-config.\n"
-                "Install dependencies with: python3 tools/setup/install_dependencies --platform macos\n"
-                "or install pkg-config manually (for example: brew install pkg-config)."
-        )
-    endif()
-    set(${out_var}
-        "${_qgc_pkg_config}"
-        CACHE FILEPATH "pkg-config executable" FORCE
-    )
-    unset(_qgc_pkg_config CACHE)
 endfunction()

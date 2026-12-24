@@ -1,6 +1,6 @@
 #include "QGCVideoStreamInfoTest.h"
-#include <QtTest/QSignalSpy>
 
+#include <QtTest/QSignalSpy>
 
 #include "QGCVideoStreamInfo.h"
 
@@ -24,7 +24,7 @@ mavlink_video_stream_information_t _makeVideoStreamInfo()
     return info;
 }
 
-mavlink_video_stream_status_t _makeVideoStreamStatusFromInfo(const mavlink_video_stream_information_t &info)
+mavlink_video_stream_status_t _makeVideoStreamStatusFromInfo(const mavlink_video_stream_information_t& info)
 {
     mavlink_video_stream_status_t status{};
     status.stream_id = info.stream_id;
@@ -38,7 +38,7 @@ mavlink_video_stream_status_t _makeVideoStreamStatusFromInfo(const mavlink_video
     return status;
 }
 
-} // namespace
+}  // namespace
 
 void QGCVideoStreamInfoTest::_aspectRatioFromResolution_test()
 {
@@ -71,13 +71,44 @@ void QGCVideoStreamInfoTest::_aspectRatioDefaultsToOneWithoutResolution_test()
     QCOMPARE(streamInfo.aspectRatio(), 1.0);
 }
 
+void QGCVideoStreamInfoTest::_stringsStopAtFieldBoundary_test()
+{
+    // MAVLink sends no terminator with a string that fills its field.
+    mavlink_video_stream_information_t info = _makeVideoStreamInfo();
+    const QByteArray name(sizeof(info.name), 'n');
+    const QByteArray uri(sizeof(info.uri), 'u');
+    (void) memcpy(info.name, name.constData(), sizeof(info.name));
+    (void) memcpy(info.uri, uri.constData(), sizeof(info.uri));
+
+    const QGCVideoStreamInfo streamInfo(info);
+    QCOMPARE(streamInfo.name(), QString::fromLatin1(name));
+    QCOMPARE(streamInfo.uri(), QString::fromLatin1(uri));
+}
+
+void QGCVideoStreamInfoTest::_updateFromAnnouncement_test()
+{
+    mavlink_video_stream_information_t info = _makeVideoStreamInfo();
+    QGCVideoStreamInfo streamInfo(info);
+    QSignalSpy spy(&streamInfo, &QGCVideoStreamInfo::infoChanged);
+
+    // The same announcement again changes nothing.
+    QVERIFY(!streamInfo.update(info));
+    QCOMPARE(spy.count(), 0);
+
+    qstrncpy(info.uri, "rtsp://127.0.0.1/moved", sizeof(info.uri));
+    info.encoding = VIDEO_STREAM_ENCODING_H265;
+    QVERIFY(streamInfo.update(info));
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(streamInfo.uri(), QStringLiteral("rtsp://127.0.0.1/moved"));
+    QCOMPARE(streamInfo.encoding(), static_cast<quint8>(VIDEO_STREAM_ENCODING_H265));
+}
+
 void QGCVideoStreamInfoTest::_updateNoChange_test()
 {
     const mavlink_video_stream_information_t info = _makeVideoStreamInfo();
     QGCVideoStreamInfo streamInfo(info);
 
     QSignalSpy spy(&streamInfo, &QGCVideoStreamInfo::infoChanged);
-    QVERIFY(spy.isValid());
 
     const bool changed = streamInfo.update(_makeVideoStreamStatusFromInfo(info));
     QVERIFY(!changed);
@@ -90,7 +121,6 @@ void QGCVideoStreamInfoTest::_updateChangedFieldsEmitsSignal_test()
     QGCVideoStreamInfo streamInfo(info);
 
     QSignalSpy spy(&streamInfo, &QGCVideoStreamInfo::infoChanged);
-    QVERIFY(spy.isValid());
 
     mavlink_video_stream_status_t updated = _makeVideoStreamStatusFromInfo(info);
     updated.flags = VIDEO_STREAM_STATUS_FLAGS_RUNNING | VIDEO_STREAM_STATUS_FLAGS_THERMAL;
@@ -113,4 +143,4 @@ void QGCVideoStreamInfoTest::_updateChangedFieldsEmitsSignal_test()
     QVERIFY(streamInfo.isThermal());
 }
 
-UT_REGISTER_TEST(QGCVideoStreamInfoTest, TestLabel::Unit)
+UT_REGISTER_TEST_LIGHTWEIGHT(QGCVideoStreamInfoTest)

@@ -7,7 +7,7 @@
 #include "MAVLinkEnums.h"
 #include "QGroundControlQmlGlobal.h"
 #include "RallyPoint.h"
-#include "TerrainQuery.h"
+#include "TerrainElevation.h"
 #include "UnitTestCoords.h"
 
 namespace {
@@ -19,16 +19,16 @@ QGeoCoordinate referenceCoord()
     return QGeoCoordinate(47.6062, -122.3321, 125.5);
 }
 
-} // namespace
+}  // namespace
 
 void RallyPointTest::_testCoordinateConstruction()
 {
     const QGeoCoordinate coord = referenceCoord();
     RallyPoint rp(coord);
 
-    QCOMPARE(rp.coordinate().latitude(),  coord.latitude());
+    QCOMPARE(rp.coordinate().latitude(), coord.latitude());
     QCOMPARE(rp.coordinate().longitude(), coord.longitude());
-    QCOMPARE(rp.coordinate().altitude(),  coord.altitude());
+    QCOMPARE(rp.coordinate().altitude(), coord.altitude());
 
     // Constructing from a coordinate is not an edit
     QVERIFY(!rp.dirty());
@@ -54,9 +54,9 @@ void RallyPointTest::_testAssignmentUpdatesAllAxes()
     dest = source;
 
     // All three axes are copied through the internal Facts.
-    QCOMPARE(dest.coordinate().latitude(),  source.coordinate().latitude());
+    QCOMPARE(dest.coordinate().latitude(), source.coordinate().latitude());
     QCOMPARE(dest.coordinate().longitude(), source.coordinate().longitude());
-    QCOMPARE(dest.coordinate().altitude(),  source.coordinate().altitude());
+    QCOMPARE(dest.coordinate().altitude(), source.coordinate().altitude());
 
     // Assignment operator always emits coordinateChanged at least once.
     QVERIFY(coordSpy.count() >= 1);
@@ -152,24 +152,13 @@ void RallyPointTest::_testMavFrameMapping_data()
     QTest::addColumn<int>("expectedAltitudeFrame");
     QTest::addColumn<int>("expectedUploadFrame");
 
-    QTest::newRow("global") << int(MAV_FRAME_GLOBAL) << int(QGroundControlQmlGlobal::AltitudeFrameAbsolute)
-                            << int(MAV_FRAME_GLOBAL);
-    QTest::newRow("global int") << int(MAV_FRAME_GLOBAL_INT) << int(QGroundControlQmlGlobal::AltitudeFrameAbsolute)
-                                << int(MAV_FRAME_GLOBAL);
-    QTest::newRow("relative") << int(MAV_FRAME_GLOBAL_RELATIVE_ALT)
-                              << int(QGroundControlQmlGlobal::AltitudeFrameRelative)
-                              << int(MAV_FRAME_GLOBAL_RELATIVE_ALT);
-    QTest::newRow("relative int") << int(MAV_FRAME_GLOBAL_RELATIVE_ALT_INT)
-                                  << int(QGroundControlQmlGlobal::AltitudeFrameRelative)
-                                  << int(MAV_FRAME_GLOBAL_RELATIVE_ALT);
-    QTest::newRow("terrain") << int(MAV_FRAME_GLOBAL_TERRAIN_ALT) << int(QGroundControlQmlGlobal::AltitudeFrameTerrain)
-                             << int(MAV_FRAME_GLOBAL_TERRAIN_ALT);
-    QTest::newRow("terrain int") << int(MAV_FRAME_GLOBAL_TERRAIN_ALT_INT)
-                                 << int(QGroundControlQmlGlobal::AltitudeFrameTerrain)
-                                 << int(MAV_FRAME_GLOBAL_TERRAIN_ALT);
-    QTest::newRow("unsupported frame is relative")
-        << int(MAV_FRAME_LOCAL_NED) << int(QGroundControlQmlGlobal::AltitudeFrameRelative)
-        << int(MAV_FRAME_GLOBAL_RELATIVE_ALT);
+    QTest::newRow("global") << int(MAV_FRAME_GLOBAL) << int(QGroundControlQmlGlobal::AltitudeFrameAbsolute) << int(MAV_FRAME_GLOBAL);
+    QTest::newRow("global int") << int(MAV_FRAME_GLOBAL_INT) << int(QGroundControlQmlGlobal::AltitudeFrameAbsolute) << int(MAV_FRAME_GLOBAL);
+    QTest::newRow("relative") << int(MAV_FRAME_GLOBAL_RELATIVE_ALT) << int(QGroundControlQmlGlobal::AltitudeFrameRelative) << int(MAV_FRAME_GLOBAL_RELATIVE_ALT);
+    QTest::newRow("relative int") << int(MAV_FRAME_GLOBAL_RELATIVE_ALT_INT) << int(QGroundControlQmlGlobal::AltitudeFrameRelative) << int(MAV_FRAME_GLOBAL_RELATIVE_ALT);
+    QTest::newRow("terrain") << int(MAV_FRAME_GLOBAL_TERRAIN_ALT) << int(QGroundControlQmlGlobal::AltitudeFrameTerrain) << int(MAV_FRAME_GLOBAL_TERRAIN_ALT);
+    QTest::newRow("terrain int") << int(MAV_FRAME_GLOBAL_TERRAIN_ALT_INT) << int(QGroundControlQmlGlobal::AltitudeFrameTerrain) << int(MAV_FRAME_GLOBAL_TERRAIN_ALT);
+    QTest::newRow("unsupported frame is relative") << int(MAV_FRAME_LOCAL_NED) << int(QGroundControlQmlGlobal::AltitudeFrameRelative) << int(MAV_FRAME_GLOBAL_RELATIVE_ALT);
 }
 
 void RallyPointTest::_testMavFrameMapping()
@@ -178,8 +167,7 @@ void RallyPointTest::_testMavFrameMapping()
     QFETCH(int, expectedAltitudeFrame);
     QFETCH(int, expectedUploadFrame);
 
-    const QGroundControlQmlGlobal::AltitudeFrame altitudeFrame =
-        RallyPoint::altitudeFrameFromMavFrame(static_cast<MAV_FRAME>(mavFrame));
+    const QGroundControlQmlGlobal::AltitudeFrame altitudeFrame = RallyPoint::altitudeFrameFromMavFrame(static_cast<MAV_FRAME>(mavFrame));
 
     QCOMPARE(int(altitudeFrame), expectedAltitudeFrame);
     QCOMPARE(int(RallyPoint::mavFrame(altitudeFrame)), expectedUploadFrame);
@@ -258,7 +246,16 @@ void RallyPointTest::_answerTerrainQuery(RallyPoint& rp, bool success, const QLi
 {
     rp._lastTerrainQueryLatitude = rp.coordinate().latitude();
     rp._lastTerrainQueryLongitude = rp.coordinate().longitude();
-    rp._terrainDataReceived(success, heights);
+    // The answer delivered here takes the place of the one a request in flight would bring
+    rp._terrainRequest.cancel();
+    rp._terrainHeightsReceived(TerrainHeights{.status = success ? TerrainStatus::Ok : TerrainStatus::Unavailable, .heights = heights});
+}
+
+void RallyPointTest::_waitForTerrainAnswerAt(const QGeoCoordinate& coordinate)
+{
+    bool answered = false;
+    const TerrainRequest request = TerrainElevation::instance()->requestHeights({coordinate}, this, [&answered](const TerrainHeights&) { answered = true; });
+    QTRY_VERIFY_WITH_TIMEOUT(answered, TestTimeout::mediumMs());
 }
 
 void RallyPointTest::_testTerrainAltitudeSeedsAbsoluteFrame()
@@ -310,13 +307,13 @@ void RallyPointTest::_testEditingAltitudeDiscardsPendingTerrainAnswer()
 {
     RallyPoint rp(referenceCoord());
 
-    // Stands in for the request a frame change to AMSL has in flight
-    TerrainAtCoordinateQuery pendingQuery(false /* autoDelete */);
-    connect(&pendingQuery, &TerrainAtCoordinateQuery::terrainDataReceived, &rp, &RallyPoint::_terrainDataReceived);
-    rp._terrainQuery = &pendingQuery;
+    // As a frame change to AMSL does: a request is in flight
+    rp.useTerrainAltitude();
+    QVERIFY(rp.terrainQueryPending());
 
     rp.altitude()->setRawValue(400.0);
-    pendingQuery.signalTerrainData(true, {321.5});
+    QVERIFY(!rp.terrainQueryPending());
+    _waitForTerrainAnswerAt(rp.coordinate());
 
     QCOMPARE(int(rp.altitudeFrame()), int(QGroundControlQmlGlobal::AltitudeFrameRelative));
     QCOMPARE(rp.coordinate().altitude(), 400.0);
@@ -330,13 +327,13 @@ void RallyPointTest::_testTerrainAnswerForMovedPointIsDiscarded()
 
     const QGeoCoordinate movedCoord(referenceCoord().latitude() + 0.001, referenceCoord().longitude(), 125.5);
     rp.setCoordinate(movedCoord);
-    rp._terrainDataReceived(true, {321.5});
+    rp._terrainHeightsReceived(TerrainHeights{.status = TerrainStatus::Ok, .heights = {321.5}});
 
     QCOMPARE(int(rp.altitudeFrame()), int(QGroundControlQmlGlobal::AltitudeFrameRelative));
     QCOMPARE(rp.coordinate().altitude(), referenceCoord().altitude());
     QVERIFY(!rp._followTerrain);
     // A new request for the new position replaced the stale one
-    QVERIFY(rp._terrainQuery);
+    QVERIFY(rp._terrainRequest.isActive());
     QCOMPARE(rp._lastTerrainQueryLatitude, movedCoord.latitude());
 }
 
@@ -350,7 +347,7 @@ void RallyPointTest::_testUseTerrainAltitudeSupersedesPendingMoveRequest()
     rp.useTerrainAltitude();
 
     QVERIFY(!rp._terrainQueryTimer.isActive());
-    QVERIFY(rp._terrainQuery);
+    QVERIFY(rp._terrainRequest.isActive());
 }
 
 void RallyPointTest::_testTerrainQueryPending()
@@ -380,13 +377,12 @@ void RallyPointTest::_testSelectingFrameCancelsPendingTerrainAnswer()
 {
     RallyPoint rp(referenceCoord());
 
-    // Stands in for the request that selecting AMSL has in flight while the frame is still Relative
-    TerrainAtCoordinateQuery pendingQuery(false /* autoDelete */);
-    connect(&pendingQuery, &TerrainAtCoordinateQuery::terrainDataReceived, &rp, &RallyPoint::_terrainDataReceived);
-    rp._terrainQuery = &pendingQuery;
+    // As selecting AMSL does while the frame is still Relative: a request is in flight
+    rp.useTerrainAltitude();
+    QVERIFY(rp.terrainQueryPending());
 
     rp.changeAltitudeFrame(QGroundControlQmlGlobal::AltitudeFrameRelative, 0);
-    pendingQuery.signalTerrainData(true, {321.5});
+    _waitForTerrainAnswerAt(rp.coordinate());
 
     QCOMPARE(int(rp.altitudeFrame()), int(QGroundControlQmlGlobal::AltitudeFrameRelative));
     QCOMPARE(rp.coordinate().altitude(), referenceCoord().altitude());
@@ -412,4 +408,4 @@ void RallyPointTest::_testExplicitAbsoluteRequestSwitchesFrameWhenTerrainFails()
     QVERIFY(!rp.terrainQueryFailed());
 }
 
-UT_REGISTER_TEST(RallyPointTest, TestLabel::Unit, TestLabel::MissionManager)
+UT_REGISTER_TEST(RallyPointTest)

@@ -16,7 +16,7 @@
     - [视频](qgc-user-guide/fly_view/video.md)
     - [视频覆盖](qgc-user-guide/fly_view/video_overlay.md)
   - [3D View](qgc-user-guide/viewer_3d/viewer_3d.md)
-  - [GeoMap Engine (Tech Preview)](qgc-user-guide/fly_view/geoview.md)
+  - [Fly View Map](qgc-user-guide/fly_view/geoview.md)
 
 - [Plan](qgc-user-guide/plan_view/plan_view.md)
   - [GeoFence](qgc-user-guide/plan_view/plan_geofence.md)
@@ -89,6 +89,7 @@
   - [日志下载](qgc-user-guide/analyze_view/log_download.md)
   - [重放飞行数据](qgc-user-guide/fly_view/replay_flight_data.md)
   - [地理标记图像 (PX4)](qgc-user-guide/analyze_view/geotag_images.md)
+  - [Video Recordings](qgc-user-guide/analyze_view/video_recordings.md)
   - [MAVLink 控制台(PX4)](qgc-user-guide/analyze_view/mavlink_console.md)
   - [MAVLink 检查器](qgc-user-guide/analyze_view/mavlink_inspector.md)
 
@@ -98,6 +99,7 @@
     - [Setup Problems](qgc-user-guide/troubleshooting/qgc_setup.md)
     - [Usage Problems](qgc-user-guide/troubleshooting/qgc_usage.md)
       - [Connection problems](qgc-user-guide/troubleshooting/vehicle_connection.md)
+      - [Joystick Calibration failures](qgc-user-guide/troubleshooting/joystick_calibration.md)
       - [Parameter Download failures](qgc-user-guide/troubleshooting/parameter_download.md)
       - [Plan Upload/Download failures](qgc-user-guide/troubleshooting/plan_upload_download.md)
       - [Resume Mission failures](qgc-user-guide/troubleshooting/resume_mission.md)

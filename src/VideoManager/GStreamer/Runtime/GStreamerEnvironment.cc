@@ -6,7 +6,9 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QHash>
 #include <QtCore/QRegularExpression>
+#include <QtCore/QSaveFile>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QStringList>
 #include <QtCore/QSysInfo>
@@ -15,9 +17,6 @@
 #include "QGCLoggingCategory.h"
 
 #ifdef Q_OS_ANDROID
-#include <android/asset_manager.h>
-#include <android/asset_manager_jni.h>
-
 #include <QtCore/QJniEnvironment>
 #include <QtCore/QJniObject>
 #endif
@@ -30,21 +29,29 @@
 
 QGC_LOGGING_CATEGORY(GStreamerEnvLog, "Video.GStreamer.Environment")
 
+#ifdef Q_OS_ANDROID
+// GStreamer's Android plugins (androidmedia) look the JNI state up in libgstreamer_android.so, which keeps what this
+// sets (Platform/gst_android_jni.c).
+extern "C" void qgc_gst_android_set_jni_state(JavaVM* javaVm, jobject context, jobject classLoader);
+#endif
+
 namespace {
 
 using GStreamer::Environment::BundledRuntime;
 using GStreamer::Environment::BundleLayout;
 using GStreamer::Environment::DesktopInstall;
-using GStreamer::Environment::ValidationResult;
 
 // Single source of truth for the managed plugin-path/scanner vars: keeps _clearManagedGstEnvVars
-// and logDiagnostics from drifting. Each site layers its own extras (GIO/PTP, registry) on top.
+// and logDiagnostics from drifting. Each site layers its own extras (GIO, registry) on top.
 constexpr const char* kManagedGstPathVars[] = {
-    "GST_PLUGIN_PATH",    "GST_PLUGIN_PATH_1_0",    "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0",
-    "GST_PLUGIN_SCANNER", "GST_PLUGIN_SCANNER_1_0",
+    "GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0", "GST_PLUGIN_SCANNER", "GST_PLUGIN_SCANNER_1_0",
 };
 
 BundledRuntime s_bundledRuntime;
+
+// What this layer last set each variable to, so that preparing the environment again doesn't take its own values for
+// the user's.
+QHash<QByteArray, QString> s_managedEnvValues;
 
 QString _cleanJoin(const QString& base, const QString& relative)
 {
@@ -72,18 +79,17 @@ void _setGstEnv(const char* name, const QString& value)
 #else
     qputenv(name, value.toUtf8());
 #endif
+    s_managedEnvValues.insert(name, value);
     qCDebug(GStreamerEnvLog) << "  " << name << "=" << value;
 }
 
-QString _firstExistingPath(const QStringList& paths)
+bool _setByUser(const char* name)
 {
-    for (const QString& path : paths) {
-        if (QFileInfo::exists(path)) {
-            return path;
-        }
+    if (!qEnvironmentVariableIsSet(name)) {
+        return false;
     }
-
-    return {};
+    const auto managed = s_managedEnvValues.constFind(name);
+    return (managed == s_managedEnvValues.constEnd()) || (qEnvironmentVariable(name) != managed.value());
 }
 
 // An AppImage is mounted, and a quarantined macOS app translocated, to a new random directory on every launch: name
@@ -91,10 +97,9 @@ QString _firstExistingPath(const QStringList& paths)
 QString _stableInstallPath(const QString& installPath)
 {
     // Whatever an AppImage starts inherits APPIMAGE and APPDIR, so they only name an install inside the mount.
-    const QString appImage = qEnvironmentVariable("APPIMAGE");
+    QString appImage = qEnvironmentVariable("APPIMAGE");
     const QString mountDir = qEnvironmentVariable("APPDIR");
-    if (!appImage.isEmpty() && !mountDir.isEmpty() &&
-        installPath.startsWith(QDir::cleanPath(mountDir) + QLatin1Char('/'))) {
+    if (!appImage.isEmpty() && !mountDir.isEmpty() && installPath.startsWith(QDir::cleanPath(mountDir) + QLatin1Char('/'))) {
         return appImage;
     }
 
@@ -118,46 +123,12 @@ void _pruneUnusedRegistries(const QString& registry)
 
     const QFileInfo registryInfo(registry);
     const QDateTime cutoff = now.addDays(-kUnusedRegistryDays);
-    const QFileInfoList registries =
-        registryInfo.absoluteDir().entryInfoList({QStringLiteral("gstreamer-*.bin")}, QDir::Files);
+    const QFileInfoList registries = registryInfo.absoluteDir().entryInfoList({QStringLiteral("gstreamer-*.bin")}, QDir::Files);
     for (const QFileInfo& other : registries) {
-        if ((other.fileName() != registryInfo.fileName()) && (other.lastModified() < cutoff) &&
-            QFile::remove(other.absoluteFilePath())) {
+        if ((other.fileName() != registryInfo.fileName()) && (other.lastModified() < cutoff) && QFile::remove(other.absoluteFilePath())) {
             qCDebug(GStreamerEnvLog) << "Removed unused GStreamer registry" << other.absoluteFilePath();
         }
     }
-}
-
-// A bundled runtime's plugins differ from the system GStreamer's, so sharing the default per-user registry would make
-// each invalidate the other's plugin cache. The runtime version in the name keeps upgrades from reusing it, and the
-// install hash keeps two installs of one version (stable and daily builds) from rescanning over each other's.
-QString _usePrivateRegistry(const QString& cacheDir, const QString& installPath)
-{
-    if (cacheDir.isEmpty() || qEnvironmentVariableIsSet("GST_REGISTRY_1_0") ||
-        qEnvironmentVariableIsSet("GST_REGISTRY")) {
-        return {};
-    }
-    if (!QDir().mkpath(cacheDir)) {
-        qCWarning(GStreamerEnvLog) << "Cannot create the GStreamer registry directory" << cacheDir;
-        return {};
-    }
-
-    guint major = 0;
-    guint minor = 0;
-    guint micro = 0;
-    guint nano = 0;
-    gst_version(&major, &minor, &micro, &nano);
-    const QByteArray installHash =
-        QCryptographicHash::hash(_stableInstallPath(installPath).toUtf8(), QCryptographicHash::Sha256).toHex().left(8);
-    const QString registry =
-        _cleanJoin(cacheDir, QStringLiteral("gstreamer-%1.%2.%3-%4-%5.bin")
-                                 .arg(major)
-                                 .arg(minor)
-                                 .arg(micro)
-                                 .arg(QSysInfo::buildCpuArchitecture(), QLatin1String(installHash)));
-    _setGstEnv("GST_REGISTRY", registry);
-    _pruneUnusedRegistries(registry);
-    return registry;
 }
 
 #if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
@@ -179,70 +150,38 @@ void _setCaBundleIfUnset(const QString& caBundle)
 #endif
 
 #ifdef Q_OS_ANDROID
-// Extract an APK asset to destPath; skip rewrite when sizes already match
-// (asset bytes are immutable per APK build, so size match ⇒ same content).
-bool _extractApkAsset(const char* assetPath, const QString& destPath)
+// Hands GStreamer's Android plugins the JavaVM, the application context and its class loader, which they look up as
+// gst_init() registers them.
+void _setAndroidJniState()
 {
-    QJniObject ctx = QNativeInterface::QAndroidApplication::context();
-    if (!ctx.isValid()) {
-        qCWarning(GStreamerEnvLog) << "Cannot resolve Android Context for asset extraction";
-        return false;
+    const QJniObject activity = QNativeInterface::QAndroidApplication::context();
+    const QJniObject context = activity.isValid() ? activity.callObjectMethod("getApplicationContext", "()Landroid/content/Context;") : QJniObject();
+    const QJniObject classLoader = context.isValid() ? context.callObjectMethod("getClassLoader", "()Ljava/lang/ClassLoader;") : QJniObject();
+    if (!classLoader.isValid()) {
+        qCWarning(GStreamerEnvLog) << "No application class loader: GStreamer's MediaCodec decoders won't register";
     }
+    qgc_gst_android_set_jni_state(QJniEnvironment::javaVM(), context.object(), classLoader.object());
+}
 
-    QJniObject jAssetMgr = ctx.callObjectMethod("getAssets", "()Landroid/content/res/AssetManager;");
-    if (!jAssetMgr.isValid()) {
-        qCWarning(GStreamerEnvLog) << "Context.getAssets() returned null";
-        return false;
-    }
-
-    QJniEnvironment env;
-    AAssetManager* am = AAssetManager_fromJava(env.jniEnv(), jAssetMgr.object());
-    if (!am) {
-        qCWarning(GStreamerEnvLog) << "AAssetManager_fromJava failed";
-        return false;
-    }
-
-    AAsset* asset = AAssetManager_open(am, assetPath, AASSET_MODE_BUFFER);
-    if (!asset) {
+// Extracts an APK asset to destPath, which outlives the APK: an updated app replaces what an earlier version left.
+// Through the assets: file engine of Qt's Android platform plugin, so once the QGuiApplication exists.
+bool _extractApkAsset(const QString& assetPath, const QString& destPath)
+{
+    QFile asset(QStringLiteral("assets:/") + assetPath);
+    if (!asset.open(QIODevice::ReadOnly)) {
         qCDebug(GStreamerEnvLog) << "APK asset not present:" << assetPath;
         return false;
     }
-    const off_t assetLen = AAsset_getLength(asset);
-
-    const QFileInfo destInfo(destPath);
-    if (destInfo.exists() && destInfo.size() == assetLen) {
-        AAsset_close(asset);
-        return true;
-    }
-
-    QDir().mkpath(destInfo.absolutePath());
-    QFile out(destPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        qCWarning(GStreamerEnvLog) << "Cannot open" << destPath << "for write:" << out.errorString();
-        AAsset_close(asset);
-        return false;
-    }
-
-    const void* buf = AAsset_getBuffer(asset);
-    bool ok = false;
-    if (buf && assetLen > 0) {
-        ok = (out.write(static_cast<const char*>(buf), assetLen) == assetLen);
-    }
-    out.close();
-    // close() flushes; a flush failure surfaces via error() after close.
-    ok = ok && (out.error() == QFileDevice::NoError);
-    AAsset_close(asset);
+    const QByteArray content = asset.readAll();
+    const bool ok = !content.isEmpty() && GStreamer::Environment::writeIfChanged(destPath, content);
     if (!ok) {
         qCWarning(GStreamerEnvLog) << "Failed writing asset" << assetPath << "to" << destPath;
-        QFile::remove(destPath);
     }
     return ok;
 }
 #endif
 
-// QGC_GST_SYSTEM_PLUGINS: a Linux build with QGC_GST_BUNDLE_PLUGINS=OFF, packaged with the system's plugins, which it
-// always uses as they are.
-#if !defined(Q_OS_ANDROID) && !defined(Q_OS_IOS) && !defined(QGC_GST_SYSTEM_PLUGINS)
+#if !defined(Q_OS_ANDROID) && !defined(Q_OS_IOS)
 
 void _unsetEnv(const char* name)
 {
@@ -252,40 +191,17 @@ void _unsetEnv(const char* name)
     }
 }
 
-void _setGstEnvIfExists(const char* name, const QString& path)
-{
-    if (QFileInfo::exists(path)) {
-        _setGstEnv(name, path);
-    }
-}
-
 bool _isExecutableFile(const QString& path)
 {
     const QFileInfo fileInfo(path);
     return fileInfo.exists() && fileInfo.isFile() && fileInfo.isExecutable();
 }
 
-QString _joinExistingPaths(const QStringList& paths)
-{
-    QStringList existing;
-    existing.reserve(paths.size());
-
-    for (const QString& path : paths) {
-        if (QFileInfo::exists(path) && !existing.contains(path)) {
-            existing.append(path);
-        }
-    }
-
-    return existing.join(QDir::listSeparator());
-}
-
 void _clearManagedGstEnvVars()
 {
-    static constexpr const char* gioPtpVars[] = {
-        "GIO_EXTRA_MODULES", "GIO_MODULE_DIR", "GIO_USE_VFS", "GST_PTP_HELPER_1_0", "GST_PTP_HELPER",
-    };
+    static constexpr const char* gioVars[] = {"GIO_EXTRA_MODULES", "GIO_MODULE_DIR", "GIO_USE_VFS"};
 
-    for (const char* name : gioPtpVars) {
+    for (const char* name : gioVars) {
         _unsetEnv(name);
     }
     for (const char* name : kManagedGstPathVars) {
@@ -297,20 +213,17 @@ void _setGstEnvIfExecutable(const char* name, const QString& path)
 {
     if (_isExecutableFile(path)) {
         _setGstEnv(name, path);
-    } else {
-        _unsetEnv(name);
     }
 }
 
-void _applyGstEnvVars(const QString& pluginDir, const QString& gioModDir, const QString& scannerPath,
-                      const QString& ptpPath)
+void _applyGstEnvVars(const QString& pluginDir, const QString& gioModDir, const QString& scannerPath)
 {
     qCDebug(GStreamerEnvLog) << "Applying GStreamer environment:";
 
     _clearManagedGstEnvVars();
-    _setGstEnvIfExists("GIO_EXTRA_MODULES", gioModDir);
-    _setGstEnvIfExecutable("GST_PTP_HELPER_1_0", ptpPath);
-    _setGstEnvIfExecutable("GST_PTP_HELPER", ptpPath);
+    if (!gioModDir.isEmpty()) {
+        _setGstEnv("GIO_EXTRA_MODULES", gioModDir);
+    }
     _setGstEnvIfExecutable("GST_PLUGIN_SCANNER_1_0", scannerPath);
     _setGstEnvIfExecutable("GST_PLUGIN_SCANNER", scannerPath);
     // SYSTEM_PATH replaces the default system/user plugin dirs. GST_PLUGIN_PATH (cleared above) would
@@ -339,61 +252,54 @@ void _applyGioCompatOverride(const QString& gioModDir)
 void _warnIfScannerMissing(const QString& platformLabel, const QString& scannerPath)
 {
     if (scannerPath.isEmpty()) {
-        qCWarning(GStreamerEnvLog) << "GStreamer:" << platformLabel
-                                   << "bundled gst-plugin-scanner not found; GStreamer will use in-process scanning";
+        qCWarning(GStreamerEnvLog) << "GStreamer:" << platformLabel << "bundled gst-plugin-scanner not found; GStreamer will use in-process scanning";
     } else if (!_isExecutableFile(scannerPath)) {
-        qCWarning(GStreamerEnvLog) << "GStreamer:" << platformLabel
-                                   << "gst-plugin-scanner is not executable:" << scannerPath;
+        qCWarning(GStreamerEnvLog) << "GStreamer:" << platformLabel << "gst-plugin-scanner is not executable:" << scannerPath;
     }
+}
+
+QString _firstExistingPath(const QStringList& paths)
+{
+    for (const QString& path : paths) {
+        if (QFileInfo::exists(path)) {
+            return path;
+        }
+    }
+
+    return {};
 }
 
 // Points GStreamer at the bundled runtime. Returns false, leaving the environment untouched, when no
 // bundled plugin directory exists (system GStreamer is used as-is).
 bool _applyBundleLayout(const QString& platformLabel, const BundleLayout& layout)
 {
-    const QString pluginDirs = _joinExistingPaths(layout.pluginDirs);
-    if (pluginDirs.isEmpty()) {
+    if (!QFileInfo::exists(layout.pluginDir)) {
         return false;
     }
 
     const QString scanner = _firstExistingPath(layout.scannerCandidates);
     _warnIfScannerMissing(platformLabel, scanner);
-    const QString gioModuleDir = _firstExistingPath(layout.gioModuleDirs);
-    _applyGstEnvVars(pluginDirs, gioModuleDir, scanner, _firstExistingPath(layout.ptpCandidates));
-    (void) _usePrivateRegistry(QStandardPaths::writableLocation(QStandardPaths::CacheLocation), pluginDirs);
-    s_bundledRuntime = {.pluginDirs = pluginDirs.split(QDir::listSeparator()), .gioModuleDir = gioModuleDir};
+    const QString gioModuleDir = QFileInfo::exists(layout.gioModuleDir) ? layout.gioModuleDir : QString();
+    _applyGstEnvVars(layout.pluginDir, gioModuleDir, scanner);
+    (void) GStreamer::Environment::usePrivateRegistry(QStandardPaths::writableLocation(QStandardPaths::CacheLocation), layout.pluginDir);
+    s_bundledRuntime = {.pluginDir = layout.pluginDir, .gioModuleDir = gioModuleDir};
     return true;
 }
 
-#endif  // !Q_OS_ANDROID && !Q_OS_IOS && !QGC_GST_SYSTEM_PLUGINS
+#endif  // !Q_OS_ANDROID && !Q_OS_IOS
 
-ValidationResult _setGstEnvVars(const QString& appDir)
+VideoBackend::EnvPrepResult _setGstEnvVars(const QString& appDir)
 {
-    ValidationResult result;
+    VideoBackend::EnvPrepResult result;
     s_bundledRuntime = {};
 
     qCDebug(GStreamerEnvLog) << "App directory:" << appDir;
 
 #if defined(Q_OS_MACOS)
-    const QString frameworkDir = _cleanJoin(appDir, "../Frameworks/GStreamer.framework");
-#if defined(QGC_GST_MACOS_FRAMEWORK)
-    const BundleLayout layout = GStreamer::Environment::bundleLayout(DesktopInstall::MacOSFramework, appDir);
-#else
-    const BundleLayout layout = GStreamer::Environment::bundleLayout(DesktopInstall::MacOSFlat, appDir);
-#endif
-    const bool hasBundledFramework = QFileInfo::exists(frameworkDir);
-
-    if (!_applyBundleLayout(QStringLiteral("macOS"), layout) && hasBundledFramework) {
-        result.ok = false;
-        result.error =
-            QStringLiteral("GStreamer: bundled macOS framework found but plugin directory is missing under %1")
-                .arg(frameworkDir);
-        qCCritical(GStreamerEnvLog) << result.error;
-    }
+    (void) _applyBundleLayout(QStringLiteral("macOS"), GStreamer::Environment::bundleLayout(DesktopInstall::MacOS, appDir));
 
 #elif defined(Q_OS_WIN)
-    if (_applyBundleLayout(QStringLiteral("Windows"),
-                           GStreamer::Environment::bundleLayout(DesktopInstall::Windows, appDir))) {
+    if (_applyBundleLayout(QStringLiteral("Windows"), GStreamer::Environment::bundleLayout(DesktopInstall::Windows, appDir))) {
         // Put the app's bin dir on PATH so child processes (gst-plugin-scanner.exe) can locate
         // GStreamer DLLs installed alongside the main executable.
         const QString curPath = qEnvironmentVariable("PATH");
@@ -441,16 +347,17 @@ ValidationResult _setGstEnvVars(const QString& appDir)
 
 #elif defined(Q_OS_ANDROID)
     // Static plugins — no GST_PLUGIN_PATH; APK assets are read-only, so the CA bundle is extracted
-    // to filesDir on first launch (we run gst_init from C++, not Java's GStreamer.init).
+    // to filesDir, and again when an update changes it (gst_init runs from C++, not from Java's GStreamer.init).
     {
+        _setAndroidJniState();
+
         const QString filesDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
         const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
 
         if (!filesDir.isEmpty()) {
             _setGstEnv("HOME", filesDir);
-            _setGstEnv("FONTCONFIG_PATH", _cleanJoin(filesDir, "fontconfig"));
             const QString caBundle = _cleanJoin(filesDir, "ssl/certs/ca-certificates.crt");
-            if (_extractApkAsset("ssl/certs/ca-certificates.crt", caBundle)) {
+            if (_extractApkAsset(QStringLiteral("ssl/certs/ca-certificates.crt"), caBundle)) {
                 _setCaBundleIfUnset(caBundle);
             }
             _setGstEnv("XDG_DATA_DIRS", filesDir);
@@ -470,14 +377,12 @@ ValidationResult _setGstEnvVars(const QString& appDir)
         _setGstEnv("GST_REGISTRY_FORK", QStringLiteral("no"));
     }
 
-#elif defined(Q_OS_LINUX) && !defined(QGC_GST_SYSTEM_PLUGINS)
+#elif defined(Q_OS_LINUX)
     // An AppImage or other bundle ships its runtime under <prefix>/lib; a plugin path set by the user wins.
-    if (!qEnvironmentVariableIsSet("GST_PLUGIN_PATH_1_0") && !qEnvironmentVariableIsSet("GST_PLUGIN_PATH") &&
-        !qEnvironmentVariableIsSet("GST_PLUGIN_SYSTEM_PATH_1_0") &&
-        !qEnvironmentVariableIsSet("GST_PLUGIN_SYSTEM_PATH")) {
+    if (!_setByUser("GST_PLUGIN_PATH_1_0") && !_setByUser("GST_PLUGIN_PATH") && !_setByUser("GST_PLUGIN_SYSTEM_PATH_1_0") && !_setByUser("GST_PLUGIN_SYSTEM_PATH")) {
         const BundleLayout layout = GStreamer::Environment::bundleLayout(DesktopInstall::Linux, appDir);
         if (_applyBundleLayout(QStringLiteral("Linux"), layout)) {
-            _applyGioCompatOverride(layout.gioModuleDirs.constFirst());
+            _applyGioCompatOverride(s_bundledRuntime.gioModuleDir);
         }
     }
 #endif
@@ -491,57 +396,27 @@ namespace GStreamer::Environment {
 
 BundleLayout bundleLayout(DesktopInstall install, const QString& appDir)
 {
+    const QString appLib = _cleanJoin(appDir, "../lib");
+    QStringList helperDirs{_cleanJoin(appDir, "../libexec/gstreamer-1.0")};
+    QString exeSuffix;
     switch (install) {
-        case DesktopInstall::MacOSFramework:
-        case DesktopInstall::MacOSFlat: {
-            const QString frameworkDir = _cleanJoin(appDir, "../Frameworks/GStreamer.framework");
-            QString rootDir = _firstExistingPath({
-                _cleanJoin(frameworkDir, "Versions/1.0"),
-                _cleanJoin(frameworkDir, "Versions/Current"),
-                frameworkDir,
-            });
-            if (rootDir.isEmpty()) {
-                rootDir = _cleanJoin(frameworkDir, "Versions/1.0");
-            }
-            const QString frameworkLib = _cleanJoin(rootDir, "lib");
-            const QString appLib = _cleanJoin(appDir, "../lib");
-            const QStringList libDirs = (install == DesktopInstall::MacOSFramework) ? QStringList{frameworkLib, appLib}
-                                                                                    : QStringList{appLib, frameworkLib};
-            const QStringList helperDirs = {_cleanJoin(appDir, "../libexec/gstreamer-1.0"),
-                                            _cleanJoin(rootDir, "libexec/gstreamer-1.0")};
-            return {
-                .pluginDirs = _cleanJoinAll(libDirs, "gstreamer-1.0"),
-                .gioModuleDirs = _cleanJoinAll(libDirs, "gio/modules"),
-                .scannerCandidates = _cleanJoinAll(helperDirs, "gst-plugin-scanner"),
-                .ptpCandidates = _cleanJoinAll(helperDirs, "gst-ptp-helper"),
-            };
-        }
-        case DesktopInstall::Windows: {
-            const QString libDir = _cleanJoin(appDir, "../lib");
-            const QString helperDir = _cleanJoin(appDir, "../libexec/gstreamer-1.0");
-            return {
-                .pluginDirs = {_cleanJoin(libDir, "gstreamer-1.0")},
-                .gioModuleDirs = {_cleanJoin(libDir, "gio/modules")},
-                .scannerCandidates = {_cleanJoin(helperDir, "gst-plugin-scanner.exe")},
-                .ptpCandidates = {_cleanJoin(helperDir, "gst-ptp-helper.exe")},
-            };
-        }
-        case DesktopInstall::Linux: {
-            const QString libDir = _cleanJoin(appDir, "../lib");
-            const QStringList helperDirs = {_cleanJoin(libDir, "gstreamer1.0/gstreamer-1.0"),
-                                            _cleanJoin(appDir, "../libexec/gstreamer-1.0")};
-            return {
-                .pluginDirs = {_cleanJoin(libDir, "gstreamer-1.0")},
-                .gioModuleDirs = {_cleanJoin(libDir, "gio/modules")},
-                .scannerCandidates = _cleanJoinAll(helperDirs, "gst-plugin-scanner"),
-                .ptpCandidates = _cleanJoinAll(helperDirs, "gst-ptp-helper"),
-            };
-        }
+    case DesktopInstall::MacOS:
+        break;
+    case DesktopInstall::Windows:
+        exeSuffix = QStringLiteral(".exe");
+        break;
+    case DesktopInstall::Linux:
+        helperDirs.prepend(_cleanJoin(appLib, "gstreamer1.0/gstreamer-1.0"));
+        break;
     }
-    return {};
+    return {
+        .pluginDir = _cleanJoin(appLib, "gstreamer-1.0"),
+        .gioModuleDir = _cleanJoin(appLib, "gio/modules"),
+        .scannerCandidates = _cleanJoinAll(helperDirs, QStringLiteral("gst-plugin-scanner") + exeSuffix),
+    };
 }
 
-ValidationResult prepareEnvironment(const QString& appDir)
+VideoBackend::EnvPrepResult prepareEnvironment(const QString& appDir)
 {
     // qputenv is not thread-safe against concurrent getenv; this must run on the GUI thread before
     // the QtConcurrent init worker spawns. Warn loudly rather than corrupt the environment silently.
@@ -551,9 +426,50 @@ ValidationResult prepareEnvironment(const QString& appDir)
     return _setGstEnvVars(appDir.isEmpty() ? QCoreApplication::applicationDirPath() : appDir);
 }
 
+// A bundled runtime's plugins differ from the system GStreamer's, so sharing the default per-user registry would make
+// each invalidate the other's plugin cache. The runtime version in the name keeps upgrades from reusing it, and the
+// install hash keeps two installs of one version (stable and daily builds) from rescanning over each other's.
 QString usePrivateRegistry(const QString& cacheDir, const QString& installPath)
 {
-    return _usePrivateRegistry(cacheDir, installPath);
+    if (cacheDir.isEmpty() || _setByUser("GST_REGISTRY_1_0") || _setByUser("GST_REGISTRY")) {
+        return {};
+    }
+    if (!QDir().mkpath(cacheDir)) {
+        qCWarning(GStreamerEnvLog) << "Cannot create the GStreamer registry directory" << cacheDir;
+        return {};
+    }
+
+    guint major = 0;
+    guint minor = 0;
+    guint micro = 0;
+    guint nano = 0;
+    gst_version(&major, &minor, &micro, &nano);
+    const QByteArray installHash = QCryptographicHash::hash(_stableInstallPath(installPath).toUtf8(), QCryptographicHash::Sha256).toHex().left(8);
+    QString registry =
+        _cleanJoin(cacheDir, QStringLiteral("gstreamer-%1.%2.%3-%4-%5.bin").arg(major).arg(minor).arg(micro).arg(QSysInfo::buildCpuArchitecture(), QLatin1String(installHash)));
+    _setGstEnv("GST_REGISTRY", registry);
+    _pruneUnusedRegistries(registry);
+    return registry;
+}
+
+bool writeIfChanged(const QString& path, QByteArrayView content)
+{
+    QFile current(path);
+    if (current.open(QIODevice::ReadOnly) && (current.size() == content.size()) && (current.readAll() == content)) {
+        return true;
+    }
+    current.close();
+
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+        qCWarning(GStreamerEnvLog) << "Cannot create the directory of" << path;
+        return false;
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || (file.write(content.data(), content.size()) != content.size()) || !file.commit()) {
+        qCWarning(GStreamerEnvLog) << "Cannot write" << path << ":" << file.errorString();
+        return false;
+    }
+    return true;
 }
 
 BundledRuntime bundledRuntime()

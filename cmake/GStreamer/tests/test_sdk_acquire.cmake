@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 # Drives qgc_gst_acquire_sdk offline: the archive is pre-seeded in the cache and pinned, so the
 # download step is a verified cache hit and only locking, extraction and stamping are exercised.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/..")
-include("${CMAKE_CURRENT_LIST_DIR}/_assert.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../tests/_assert.cmake")
 include(Acquire)
 
 qgc_test_sandbox(_sandbox sdk-acquire)
@@ -12,22 +12,18 @@ set(_cache_dir "${CPM_SOURCE_CACHE}/gstreamer-test-${_version}")
 set(_content "${_cache_dir}/sdk")
 
 # Exits non-zero when it can take the lock passed as LOCK, i.e. when nobody else holds it.
-file(WRITE "${_sandbox}/try_lock.cmake" "file(LOCK \"\${LOCK}\" TIMEOUT 0 RESULT_VARIABLE _result)\n"
-                                        "if(_result EQUAL 0)\n    message(FATAL_ERROR \"lock was free\")\nendif()\n"
-)
+file(WRITE "${_sandbox}/try_lock.cmake" "file(LOCK \"\${LOCK}\" TIMEOUT 0 RESULT_VARIABLE _result)\n" "if(_result EQUAL 0)\n    message(FATAL_ERROR \"lock was free\")\nendif()\n")
 
 # Packs <marker> as payload/marker.txt into the cached archive and pins its hash.
 function(_qgc_test_seed_archive marker)
     file(REMOVE_RECURSE "${_sandbox}/src")
     file(WRITE "${_sandbox}/src/payload/marker.txt" "${marker}")
     file(MAKE_DIRECTORY "${_cache_dir}")
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E tar cJf "${_cache_dir}/sdk.tar.xz" payload
-        WORKING_DIRECTORY "${_sandbox}/src" COMMAND_ERROR_IS_FATAL ANY
-    )
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cJf "${_cache_dir}/sdk.tar.xz" payload WORKING_DIRECTORY "${_sandbox}/src" COMMAND_ERROR_IS_FATAL ANY)
     file(SHA256 "${_cache_dir}/sdk.tar.xz" _hash)
+    qgc_test_build_config(${_version} android ${_hash})
     set(QGC_BUILD_CONFIG_CONTENT
-        "{\"gstreamer\":{\"checksums\":{\"${_version}\":{\"android\":\"${_hash}\"}}}}"
+        "${QGC_BUILD_CONFIG_CONTENT}"
         PARENT_SCOPE
     )
 endfunction()
@@ -105,7 +101,7 @@ qgc_test_pass("a pinned tree is used without its archive")
 
 # Either way the SDK's notice and SBOM entry name the package it came from.
 qgc_gst_get_package_url(android ${_version} _url)
-qgc_gst_get_fallback_checksum(android ${_version} _pin)
+qgc_gst_get_pinned_checksum(android ${_version} _pin)
 string(REPLACE "SHA256=" "" _pin "${_pin}")
 qgc_test_assert_streq("recorded package" "${_url}|${_pin}" "$CACHE{QGC_GST_RESOLVED_PACKAGES}")
 qgc_test_pass("acquired package recorded")

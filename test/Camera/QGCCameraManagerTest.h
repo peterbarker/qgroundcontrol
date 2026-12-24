@@ -9,4 +9,10 @@ class QGCCameraManagerTest : public VehicleTest
 private slots:
     void _testCameraList();
     void _testLostCameraCleanupWithPendingRequest();
+    void _testLostCurrentCameraIsAnnounced();
+    void _testCamerasOfOneModelAreToldApart();
+
+private:
+    /// A camera appears on the vehicle: one heartbeat, and its answer to the request for its information.
+    void _addCamera(uint8_t compId, const char* model);
 };

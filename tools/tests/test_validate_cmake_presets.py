@@ -12,6 +12,9 @@ from validate_cmake_presets import validate_presets
 if TYPE_CHECKING:
     from pathlib import Path
 
+# jsonschema deprecates what a later release rejects, such as a `$schema` it has to guess the dialect of.
+pytestmark = pytest.mark.filterwarnings("error::DeprecationWarning")
+
 SCHEMA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -39,11 +42,12 @@ def test_reports_schema_violations_with_their_location(tmp_path: Path) -> None:
 
 
 def test_repository_presets_match_the_locked_cmake_schema() -> None:
-    try:
-        validate_cmake_presets.presets_schema_path()
-    except validate_cmake_presets.metadata.PackageNotFoundError:
-        pytest.skip("the build group's cmake package is not installed")
     assert validate_cmake_presets.main([]) == 0
+
+
+def test_locked_cmake_schema_rejects_an_unknown_preset_field(tmp_path: Path) -> None:
+    preset = {"version": 8, "configurePresets": [{"name": "debug", "unknownField": True}]}
+    assert validate_cmake_presets.main([str(_write(tmp_path, "CMakePresets.json", preset))]) == 1
 
 
 def test_missing_cmake_package_fails(monkeypatch: pytest.MonkeyPatch) -> None:

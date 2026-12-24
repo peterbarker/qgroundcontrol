@@ -1,11 +1,10 @@
 #include "FlyViewSettings.h"
 
-DECLARE_SETTINGGROUP(FlyView, "FlyView")
-{
-}
+DECLARE_SETTINGGROUP(FlyView, "FlyView") {}
 
-DECLARE_SETTINGSFACT(FlyViewSettings, useGeoMapEngine)
 DECLARE_SETTINGSFACT(FlyViewSettings, geoMapDebugUI)
+DECLARE_SETTINGSFACT(FlyViewSettings, geoMapCameraMode)
+DECLARE_SETTINGSFACT(FlyViewSettings, geoMapCameraTilt)
 DECLARE_SETTINGSFACT(FlyViewSettings, guidedMinimumAltitude)
 DECLARE_SETTINGSFACT(FlyViewSettings, guidedMaximumAltitude)
 DECLARE_SETTINGSFACT(FlyViewSettings, showLogReplayStatusBar)
@@ -15,6 +14,7 @@ DECLARE_SETTINGSFACT(FlyViewSettings, maxGoToLocationDistance)
 DECLARE_SETTINGSFACT(FlyViewSettings, forwardFlightGoToLocationLoiterRad)
 DECLARE_SETTINGSFACT(FlyViewSettings, goToLocationRequiresConfirmInGuided)
 DECLARE_SETTINGSFACT(FlyViewSettings, keepMapCenteredOnVehicle)
+DECLARE_SETTINGSFACT(FlyViewSettings, showRtkBaseStation)
 DECLARE_SETTINGSFACT(FlyViewSettings, showSimpleCameraControl)
 DECLARE_SETTINGSFACT(FlyViewSettings, showObstacleDistanceOverlay)
 DECLARE_SETTINGSFACT(FlyViewSettings, updateHomePosition)

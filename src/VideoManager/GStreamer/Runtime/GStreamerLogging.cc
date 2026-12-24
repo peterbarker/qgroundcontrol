@@ -48,23 +48,39 @@ void glib_log_handler(const gchar* log_domain, GLogLevelFlags log_level, const g
         return;
     }
 
-    switch (log_level & G_LOG_LEVEL_MASK) {
-        case G_LOG_LEVEL_ERROR:
-        case G_LOG_LEVEL_CRITICAL:
-            qCCritical(GStreamerLoggingLog) << domain << msg;
-            break;
-        case G_LOG_LEVEL_WARNING:
-            qCWarning(GStreamerLoggingLog) << domain << msg;
-            break;
-        case G_LOG_LEVEL_MESSAGE:
-        case G_LOG_LEVEL_INFO:
-            qCInfo(GStreamerLoggingLog) << domain << msg;
-            break;
-        case G_LOG_LEVEL_DEBUG:
-        default:
-            qCDebug(GStreamerLoggingLog) << domain << msg;
-            break;
+    // libproxy can't parse "169.254/16", which macOS lists by default among the hosts that bypass a proxy. It skips the
+    // entry, and says so each time rtspsrc looks up the proxy.
+    if ((domain == QStringLiteral("pxbackend")) && msg.startsWith(QStringLiteral("Could not parse ignore mask"))) {
+        qCDebug(GStreamerLoggingLog) << domain << msg;
+        return;
     }
+
+    switch (log_level & G_LOG_LEVEL_MASK) {
+    case G_LOG_LEVEL_ERROR:
+    case G_LOG_LEVEL_CRITICAL:
+        qCCritical(GStreamerLoggingLog) << domain << msg;
+        break;
+    case G_LOG_LEVEL_WARNING:
+        qCWarning(GStreamerLoggingLog) << domain << msg;
+        break;
+    case G_LOG_LEVEL_MESSAGE:
+    case G_LOG_LEVEL_INFO:
+        qCInfo(GStreamerLoggingLog) << domain << msg;
+        break;
+    case G_LOG_LEVEL_DEBUG:
+    default:
+        qCDebug(GStreamerLoggingLog) << domain << msg;
+        break;
+    }
+}
+
+/// gst_debug_set_default_threshold() may be called before gst_init().
+void applyDebugLevel(int level)
+{
+    const int maxLevel = GStreamer::nativeDebugLogRequested() ? static_cast<int>(GST_LEVEL_MEMDUMP) : kMaxBridgedLevel;
+    const int clamped = std::clamp(level, 0, maxLevel);
+    gst_debug_set_default_threshold(static_cast<GstDebugLevel>(clamped));
+    qCDebug(GStreamerLoggingLog) << "GStreamer debug threshold set to" << clamped;
 }
 
 }  // anonymous namespace
@@ -90,12 +106,10 @@ void redirectGLibLogging()
 
 bool nativeDebugLogRequested()
 {
-    return !qEnvironmentVariableIsEmpty("GST_DEBUG") || !qEnvironmentVariableIsEmpty("GST_DEBUG_FILE") ||
-           !qEnvironmentVariableIsEmpty("GST_TRACERS");
+    return !qEnvironmentVariableIsEmpty("GST_DEBUG") || !qEnvironmentVariableIsEmpty("GST_DEBUG_FILE") || !qEnvironmentVariableIsEmpty("GST_TRACERS");
 }
 
-void qtGstLog(GstDebugCategory* category, GstDebugLevel level, const gchar* file, const gchar* function, gint line,
-              GObject* object, GstDebugMessage* message, gpointer data)
+void qtGstLog(GstDebugCategory* category, GstDebugLevel level, const gchar* file, const gchar* function, gint line, GObject* object, GstDebugMessage* message, gpointer data)
 {
     Q_UNUSED(category);
     Q_UNUSED(data);
@@ -103,28 +117,32 @@ void qtGstLog(GstDebugCategory* category, GstDebugLevel level, const gchar* file
     // gst_debug_log() has already applied the category threshold.
     QtMsgType type = QtDebugMsg;
     switch (level) {
-        case GST_LEVEL_ERROR:
-            type = QtCriticalMsg;
-            break;
-        case GST_LEVEL_WARNING:
-            type = QtWarningMsg;
-            break;
-        case GST_LEVEL_FIXME:
-        case GST_LEVEL_INFO:
-            type = QtInfoMsg;
-            break;
-        default:
-            break;
+    case GST_LEVEL_ERROR:
+        type = QtCriticalMsg;
+        break;
+    case GST_LEVEL_WARNING:
+        type = QtWarningMsg;
+        break;
+    case GST_LEVEL_FIXME:
+    case GST_LEVEL_INFO:
+        type = QtInfoMsg;
+        break;
+    default:
+        break;
     }
     if (!GStreamerAPILog().isEnabled(type)) {
         return;
     }
 
-    const GStreamer::GCharPtr objectInfo =
-        object ? GStreamer::adoptGChar(gst_info_strdup_printf("%" GST_PTR_FORMAT " ", object)) : nullptr;
-    const char* const prefix = objectInfo ? objectInfo.get() : "";
-    qt_message_output(type, QMessageLogContext(file, line, function, GStreamerAPILog().categoryName()),
-                      QString::fromUtf8(prefix) + QString::fromUtf8(gst_debug_message_get(message)));
+    QString source;
+    if (object) {
+        const GStreamer::GCharPtr objectInfo = GStreamer::adoptGChar(gst_info_strdup_printf("%" GST_PTR_FORMAT " ", object));
+        source = QString::fromUtf8(objectInfo.get());
+    } else if (const gchar* const id = gst_debug_message_get_id(message); id && (id[0] != '\0')) {
+        // A line logged with GST_*_ID names its source by an id instead of an object.
+        source = QLatin1Char('<') + QString::fromUtf8(id) + QLatin1String("> ");
+    }
+    qt_message_output(type, QMessageLogContext(file, line, function, GStreamerAPILog().categoryName()), source + QString::fromUtf8(gst_debug_message_get(message)));
 }
 
 void configureDebugLogging(std::optional<int> level)
@@ -144,7 +162,7 @@ void configureDebugLogging(std::optional<int> level)
 
     // A GStreamer development build (nano > 0, as the official 1.28.8 Windows SDK is) defaults to GST_LEVEL_ERROR
     // rather than GST_LEVEL_NONE, so the setting's default is applied explicitly.
-    setDebugLevel(level.value_or(GST_LEVEL_NONE));
+    applyDebugLevel(level.value_or(GST_LEVEL_NONE));
 }
 
 void setDebugLevel(int level)
@@ -152,10 +170,7 @@ void setDebugLevel(int level)
     if (!gst_is_initialized()) {
         return;
     }
-    const int maxLevel = nativeDebugLogRequested() ? static_cast<int>(GST_LEVEL_MEMDUMP) : kMaxBridgedLevel;
-    const int clamped = std::clamp(level, 0, maxLevel);
-    gst_debug_set_default_threshold(static_cast<GstDebugLevel>(clamped));
-    qCDebug(GStreamerLoggingLog) << "GStreamer debug threshold set to" << clamped;
+    applyDebugLevel(level);
 }
 
 }  // namespace GStreamer

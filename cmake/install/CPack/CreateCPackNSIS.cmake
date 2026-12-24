@@ -11,6 +11,9 @@ include(CreateCPackCommon)
 set(CPACK_GENERATOR "NSIS")
 set(CPACK_BINARY_NSIS ON)
 
+# Install Runtime directly so the preinstall hook runs before files are extracted.
+set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR};${CMAKE_PROJECT_NAME};Runtime;/")
+
 # Normalize Windows processor aliases for stable installer artifact filenames.
 function(_qgc_normalize_nsis_arch processor output_variable)
     string(TOLOWER "${processor}" normalized_processor)
@@ -229,7 +232,13 @@ string(CONFIGURE "${_qgc_nsis_delete_icons}" CPACK_NSIS_DELETE_ICONS_EXTRA @ONLY
 # ----------------------------------------------------------------------------
 # Installer Options
 # ----------------------------------------------------------------------------
-set(CPACK_NSIS_COMPRESSOR "/SOLID /FINAL lzma")
+if(QGC_NSIS_COMPRESS)
+    set(CPACK_NSIS_COMPRESSOR "/SOLID /FINAL lzma")
+else()
+    # NSIS ignores SetCompress in solid mode.
+    set(CPACK_NSIS_COMPRESSOR "/FINAL zlib")
+    set(CPACK_NSIS_DEFINES "  SetCompress off")
+endif()
 set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL OFF)
 set(CPACK_NSIS_MODIFY_PATH OFF)
 set(CPACK_NSIS_DISPLAY_NAME "${CMAKE_PROJECT_NAME}")

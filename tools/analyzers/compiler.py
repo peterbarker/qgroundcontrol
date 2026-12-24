@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, ClassVar, NamedTuple, TypedDict
+from typing import Any, ClassVar, NamedTuple
 
-from common.git import changed_ranges, diff_base, pr_diff_refs, run_git
 from common.io import read_json, write_json
 from common.proc import require_tools, run_captured
 
-from analyzers.base import AnalysisResult, AnalyzerBase
+from analyzers.base import AnalysisResult
 
 from .dependencies import DependencyScanError, scan_dependencies
+from .reporting import Diagnostic, FileTiming, Messages, ReportingAnalyzer
 from .result_cache import CachedResult, ResultCache
 
 
@@ -44,24 +43,6 @@ class DiagnosticDeduplicator:
         return "".join(kept)
 
 
-# A header's diagnostics repeat in every translation unit that includes it.
-_DIAGNOSTIC = re.compile(
-    r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): (?P<severity>warning|error): "
-    r".*?(?: \[(?P<check>[^\]\n]+)\])?$",
-    re.MULTILINE,
-)
-
-Diagnostic = tuple[str, int, int, str, str]
-"""One diagnostic location: file, line, column, severity, and check name."""
-
-
-class FileTiming(TypedDict):
-    file: str
-    seconds: float
-    status: str
-    cached: bool
-
-
 class FileResult(NamedTuple):
     file: str
     output: str
@@ -71,7 +52,7 @@ class FileResult(NamedTuple):
     cached: bool = False
 
 
-class CompilerAnalyzer(AnalyzerBase):
+class CompilerAnalyzer(ReportingAnalyzer):
     executable: ClassVar[str]
     arguments: ClassVar[tuple[str, ...]] = ()
 
@@ -255,94 +236,6 @@ class CompilerAnalyzer(AnalyzerBase):
     def _tool_arguments(self) -> tuple[str, ...]:
         return self.arguments
 
-    def _diagnostic_file(self, path: str) -> str:
-        """Name a diagnostic's file relative to the checkout, or to the build tree as build/..."""
-        resolved = Path(os.path.normpath(path))
-        for base, prefix in ((self.repo_root, ""), (self.build_dir, "build/")):
-            try:
-                return prefix + resolved.relative_to(base).as_posix()
-            except ValueError:
-                continue
-        return resolved.as_posix()
-
-    def _diagnostics(self, output: str) -> set[Diagnostic]:
-        """Return the output's diagnostics, identified by file, location, severity, and check."""
-        return {
-            (
-                self._diagnostic_file(match["path"]),
-                int(match["line"]),
-                int(match["column"]),
-                match["severity"],
-                match["check"] or "",
-            )
-            for match in _DIAGNOSTIC.finditer(output)
-        }
-
-    def _changed_lines(self, files: set[str]) -> dict[str, list[tuple[int, int]] | None] | None:
-        """Map each of *files* that the pull request changed to its changed line ranges.
-
-        A None range list means the whole file is new. Returns None outside a pull request
-        (PR_HEAD_SHA unset) or without a usable diff base.
-        """
-        head = os.environ.get("PR_HEAD_SHA")
-        if not head:
-            return None
-        refs = pr_diff_refs(os.environ.get("PR_BASE_SHA"), head, cwd=self.repo_root)
-        if refs is None:
-            return None
-        try:
-            base = diff_base(*refs, cwd=self.repo_root)
-            if base is None:
-                return None
-            names = run_git(
-                "diff", "--name-only", "--no-renames", base, cwd=self.repo_root, check=True
-            ).stdout.splitlines()
-            return {
-                name: changed_ranges(name, base, cwd=self.repo_root)
-                for name in sorted(files.intersection(names))
-            }
-        except subprocess.CalledProcessError as exc:
-            print(f"Cannot diff {refs[0]}..{refs[1]}; changed lines are not reported: {exc}")
-            return None
-
-    def _analyzed_commit(self) -> str:
-        """Return the checked-out commit whose line numbers the diagnostics use, or ''.
-
-        On a pull request that is GitHub's merge commit (GITHUB_SHA), not the PR head.
-        """
-        if sha := os.environ.get("GITHUB_SHA", "").strip():
-            return sha
-        try:
-            head = run_git("rev-parse", "--verify", "--quiet", "HEAD", cwd=self.repo_root)
-        except OSError:
-            return ""
-        return head.stdout.strip()
-
-    def _write_diagnostics(self, diagnostics: set[Diagnostic]) -> None:
-        """Write each unique diagnostic once; reports merge shards by the same identity.
-
-        ``commit`` names the analyzed checkout. In a pull request, ``changed`` repeats the
-        diagnostics on the lines it changed.
-        """
-        by_file: dict[str, list[list[int | str]]] = {}
-        for file, line, column, severity, check in sorted(diagnostics):
-            by_file.setdefault(file, []).append([line, column, severity, check])
-        report: dict[str, Any] = {"tool": self.name, "shard": self.shard, "diagnostics": by_file}
-        if commit := self._analyzed_commit():
-            report["commit"] = commit
-        changed_lines = self._changed_lines(set(by_file))
-        if changed_lines is not None:
-            changed = {
-                file: [
-                    row
-                    for row in by_file[file]
-                    if ranges is None or any(start <= int(row[0]) <= end for start, end in ranges)
-                ]
-                for file, ranges in changed_lines.items()
-            }
-            report["changed"] = {file: rows for file, rows in changed.items() if rows}
-        write_json(self.build_dir / f"{self.name}-diagnostics.json", report, indent=None)
-
     def _file_arguments(self, file: Path) -> tuple[str, ...]:
         return ()
 
@@ -383,7 +276,7 @@ class CompilerAnalyzer(AnalyzerBase):
 
         outputs: list[str] = []
         diagnostics = DiagnosticDeduplicator()
-        unique_diagnostics: set[Diagnostic] = set()
+        unique_diagnostics: dict[Diagnostic, Messages] = {}
         raw_path = self.build_dir / f"{self.name}-raw.txt"
         affected: list[str] = []
         errors = False
@@ -413,7 +306,10 @@ class CompilerAnalyzer(AnalyzerBase):
                 if output:
                     raw_log.write(f"=== {name} ===\n{output}\n")
                     raw_log.flush()
-                    unique_diagnostics |= self._diagnostics(output)
+                    for identity, messages in self._diagnostics(output).items():
+                        merged = unique_diagnostics.setdefault(identity, {})
+                        for message, excerpt in messages.items():
+                            merged.setdefault(message, excerpt)
                     unique_output = diagnostics.filter(output)
                     if unique_output:
                         print(unique_output, end="" if unique_output.endswith("\n") else "\n")

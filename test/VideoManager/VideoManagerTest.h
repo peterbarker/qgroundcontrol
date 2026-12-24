@@ -1,62 +1,53 @@
 #pragma once
 
-#include <memory>
+#include "VideoManagerTestBase.h"
 
-#include "UnitTest.h"
-
-class FakeVideoReceiver;
-class VideoManager;
-class VideoSettings;
-
-namespace VideoTestHelpers {
-class FactRestorer;
-}
-
-class VideoManagerTest : public UnitTest
+class VideoManagerTest : public VideoManagerTestBase
 {
     Q_OBJECT
 
 private slots:
-    void init() override;
-    void cleanup() override;
-
     void _testSettingReachesReceiver_data();
     void _testSettingReachesReceiver();
     void _testSettingChangesCoalesce();
+    void _testTrustedCertificateIsSaved();
     void _testRestartingSettingsRestartStreams_data();
     void _testRestartingSettingsRestartStreams();
-    void _testDecodingSettingsGroupRestartsStreams();
-    void _testStreamSettingsGroupFollowsLowLatency();
-    void _testStreamEnabledControlsVideo();
     void _testStopVideoCancelsEverything();
     void _testAutoStreamLeavesSettingsAlone();
     void _testThermalOnlyChangeReconfiguresThermal();
+    UT_PARAMETERIZED_TEST(_testOtherStreamsPlayInTiles);
+    void _testStateChangeWhileTileGoesIsTakenUp();
+    void _testStreamInTileBecomesPrimaryAsItIs();
+    void _testTilesStopAndStartWithTheVideo();
+    UT_PARAMETERIZED_TEST(_testCameraSourcePlaysVideoSourceOrTileCamera);
+    void _testSelectedCameraTileTakesMainPicture();
+    void _testStateChangesBeforeItsSignals();
     void _testDisableWhenDisarmed_data();
     void _testDisableWhenDisarmed();
     void _testVideoOutputRegistration();
-    void _testQmlVideoOutputRegistersItself();
+    void _testBackgroundSuspendsDisplay();
     void _testScreenshotsComeFromStreamsOnDisplay();
-    void _testStreamErrorsReachUser();
+    void _testScreenshotFailuresReachUser_data();
+    void _testScreenshotFailuresReachUser();
+    void _testForcedAspectRatioAppliesToConfiguredStream();
+    void _testScreenshotFollowsForcedAspectRatio_data();
+    void _testScreenshotFollowsForcedAspectRatio();
+    void _testAdvertisedRotationTurnsVideo_data();
+    void _testAdvertisedRotationTurnsVideo();
+    void _testConfiguredRotationTurnsVideo();
+    void _testCameraTransformTurnsItsPicture();
+    void _testSourceErrorsReachUser();
+    void _testReceiverSetWhileOldOneGoes();
+    void _testFrozenUntilNextFrame();
     void _testReconnectingFollowsLostStream();
+    void _testLinkRegainedReconnectsStreams();
+    void _testNetworkRegainedReconnectsStreams();
     void _testUvcCameraFormatReachesCamera();
     void _testUvcControlsReachCamera();
-    void _testStreamStatsReachQml();
-    void _testStreamFormatText();
-    void _testVideoViewFitsVideo_data();
-    void _testVideoViewFitsVideo();
-    void _testCameraPinchZoomSteps();
-    void _testVideoViewPlacesThermalPip();
+    void _testSourceFallingShortDegradesVideo_data();
+    void _testSourceFallingShortDegradesVideo();
+    void _testThermalPlaysOnlyWhileInUse();
     void _testStreamUriAndTransport_data();
     void _testStreamUriAndTransport();
-
-private:
-    /// Runs the queued stream updates.
-    static void _settle();
-    void _resetCounters();
-
-    VideoSettings* _videoSettings = nullptr;
-    std::unique_ptr<VideoTestHelpers::FactRestorer> _facts;
-    std::unique_ptr<VideoManager> _videoManager;
-    FakeVideoReceiver* _primary = nullptr;
-    FakeVideoReceiver* _thermal = nullptr;
 };

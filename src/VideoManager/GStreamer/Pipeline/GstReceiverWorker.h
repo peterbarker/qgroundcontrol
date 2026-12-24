@@ -6,9 +6,10 @@
 #include <QtCore/QString>
 
 #include "GstReceiverRequest.h"
+#include "GstReceiverTimings.h"
 #include "PipelineDotDumper.h"
 #include "PipelineSession.h"
-#include "RecordingPlan.h"
+#include "RecordingController.h"
 #include "StreamSupervisor.h"
 #include "StreamWatchdog.h"
 #include "VideoReceiver.h"
@@ -18,8 +19,9 @@
 class QTimer;
 
 /// GstVideoReceiver's worker, on a thread of its own: steers a PipelineSession towards the receiver's latest
-/// GstReceiverRequest (active, config, video sink, restarts, recording), reconnecting after a failure as its
-/// StreamSupervisor decides.
+/// GstReceiverRequest (active, config, video sink, restarts, reconnects, recording), reconnecting after a failure as
+/// its StreamSupervisor decides. A stream that only can't be decoded goes on, for its recording: the worker reports
+/// errorOccurred() for it, once until the stream is decoded or started anew.
 ///
 /// Reports back through its signals only, so it can outlive a receiver that stopped waiting for it.
 class GstReceiverWorker : public QObject, private PipelineSession::Listener
@@ -31,12 +33,11 @@ public:
     using RecordingRequest = GstRecordingRequest;
     using Status = GstReceiverStatus;
 
-    explicit GstReceiverWorker(QObject* parent = nullptr);
+    explicit GstReceiverWorker(const GstReceiverTimings& timings = {}, QObject* parent = nullptr);
     ~GstReceiverWorker() override;
 
     /// Steers the stream towards @p request, acting on what differs from the previous one.
     void apply(const Request& request);
-    void dumpPipelineGraph(const QString& tag) const;
     /// Stops everything and quits the thread.
     void shutdown();
 
@@ -47,6 +48,14 @@ signals:
     void recordingStarted(const QString& file);
     void recordingFinished(const QString& file, const QString& error);
     void errorOccurred(const QString& message);
+    /// VideoReceiver::certificateTrusted().
+    void certificateTrusted(const QString& endpoint, const QString& digest);
+    /// The graphics device the stream's pipeline was given is gone: the receiver restarts the stream with a new
+    /// video sink, which lets go of what they hold of it.
+    void graphicsDeviceLost();
+    /// A task the receiver posted has run, a request or its heartbeat: the worker still gets to them. Emitted by the
+    /// receiver's posting, on the worker's thread.
+    void taskDone();
 
 private:
     void _onActiveChanged();
@@ -80,13 +89,17 @@ private:
 
     void onSessionStreaming() override;
     void onSessionFailed(const PipelineSession::Failure& failure) override;
+    void onSessionGraphicsDeviceLost() override;
     void onDecodingChanged(bool decoding) override;
     void onDecoderNameChanged(const QString& name) override;
-    void onDecoderFailing() override;
+    void onDecoderFailed(const QString& cause) override;
     void onRecordingFileOpened(const QString& file) override;
     void onRecordingFileClosed(const QString& file, const QString& error) override;
     void onRecordingFailed(const QString& file, const QString& error, bool fileOpened) override;
+    void onRecordingNeedsNewFile(const QString& file) override;
+    void onRecordingNeedsFormat(const QString& file, VideoReceiver::FileFormat format) override;
 
+    const GstReceiverTimings _timings;
     QTimer* const _watchdogTimer;
     StreamSupervisor* const _supervisor;
     StreamWatchdog _watchdog;
@@ -94,10 +107,12 @@ private:
 
     Request _requested;
     Status _status;
-    /// The recording asked for, until it stops or fails; after a reconnect it continues in the next part.
-    std::optional<RecordingPlan> _recording;
+    RecordingController _recording;
 
     PipelineSession* _session = nullptr;
+    /// errorOccurred() told that the stream can't be decoded: not told again by the sessions that follow, until one
+    /// is decoded or the stream is started anew.
+    bool _decoderFailureReported = false;
     int _statsTicks = 0;
     VideoStreamStatsSampler _statsSampler;
 };

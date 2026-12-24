@@ -75,10 +75,8 @@ option(QGC_ENABLE_COVERAGE "Enable code coverage instrumentation" OFF)
 unset(_qgc_debug_build)
 option(QGC_ENABLE_CLANG_TIDY "Enable clang-tidy static analysis during build" OFF)
 option(QGC_TIME_TRACE "Emit per-TU Clang -ftime-trace JSON for build profiling (Clang only)" OFF)
-option(
-    QGC_SPLIT_DWARF
-    "Use -gsplit-dwarf + --gdb-index for faster Debug links (Linux/Android ELF only; marginal win with mold)" OFF
-)
+option(QGC_SPLIT_DWARF "Use -gsplit-dwarf + --gdb-index for faster Debug links (Linux/Android ELF only; marginal win with mold)" OFF)
+option(QGC_USE_RELEASE_QT "Link MSVC Debug builds to the release Qt and C++ runtime, several times faster to run" OFF)
 option(QGC_USE_LLD_LINK "Link MSVC builds without IPO (Debug, RelWithDebInfo) with lld-link (CMake 3.29+)" OFF)
 
 # ============================================================================
@@ -111,27 +109,6 @@ set(GStreamer_ROOT_DIR
     ""
     CACHE PATH "GStreamer SDK to use; empty selects the system SDK or an auto-downloaded one"
 )
-set(QGC_GST_VERSION
-    ""
-    CACHE STRING
-          "GStreamer version to require (Linux) or download; empty uses gstreamer.version in .github/build-config.json"
-)
-# Fail closed: only the SDK-download platforms (Android/macOS/iOS/Windows) hit this path;
-# Linux uses system pkg-config and never downloads, so ON is a no-op there.
-option(GStreamer_REQUIRE_CHECKSUM "Fail if an SDK download's checksum cannot be verified (set OFF to bypass)" ON)
-set(QGC_GST_DOWNLOAD_TIMEOUT
-    ""
-    CACHE STRING "GStreamer SDK download wall-clock timeout (seconds, default 1200)"
-)
-set(QGC_GST_CUDA_STUB_DIR
-    ""
-    CACHE PATH "Linux: directory with a cuda.h for the CUDA GPU path when no CUDA Toolkit is installed"
-)
-option(
-    QGC_GST_BUNDLE_PLUGINS
-    "Linux: install the system's GStreamer plugins and GIO modules with the app (OFF for distribution packages)" ON
-)
-option(QGC_GST_USE_HOMEBREW "macOS: build against Homebrew's gstreamer (cannot be installed or packaged)" OFF)
 
 # Coverage thresholds
 set(QGC_COVERAGE_LINE_THRESHOLD
@@ -152,11 +129,15 @@ set(QGC_VALGRIND_TIMEOUT_MULTIPLIER
 # ============================================================================
 # Compression Format Options
 # ============================================================================
-# Core formats (gzip, xz, zstd, zip) are always enabled.
-# These optional formats are rarely used in the drone ecosystem.
+# Always read: gzip and xz streams, and ZIP archives.
+# Nothing QGC reads uses these optional formats: a build without one refuses a file in it.
 
 option(QGC_ENABLE_BZIP2 "Enable BZip2 decompression support" OFF)
 option(QGC_ENABLE_LZ4 "Enable LZ4 decompression support" OFF)
+option(QGC_ENABLE_ZSTD "Enable Zstandard decompression support" OFF)
+option(QGC_ENABLE_LZMA "Enable decompression of legacy .lzma streams (xz streams are always read)" OFF)
+option(QGC_ENABLE_7ZIP "Enable extraction of 7z archives" OFF)
+option(QGC_ENABLE_TAR "Enable extraction of TAR archives, plain or compressed (.tar, .tar.gz, ...)" OFF)
 
 # ============================================================================
 # Communication Options
@@ -169,19 +150,20 @@ option(QGC_NO_SERIAL_LINK "Disable serial port communication" OFF)
 # ============================================================================
 
 option(QGC_ENABLE_GST_VIDEOSTREAMING "Enable GStreamer video backend" ON)
+# Experimental: a third video backend on the FFmpeg libraries of the Qt kit (src/VideoManager/FFmpeg). Built on desktop
+# Linux and Android with a Qt kit that ships them; left out of every other build.
+option(QGC_ENABLE_FFMPEG_VIDEO "Enable the experimental FFmpeg video backend (desktop Linux, Android)" ON)
 
 # ============================================================================
 # MAVLink Configuration
 # ============================================================================
 
 set(QGC_MAVLINK_GIT_REPO
-    "https://github.com/mavlink/mavlink.git"
+    "https://github.com/peterbarker/mavlink.git"
     CACHE STRING "MAVLink repository URL"
 )
-set(QGC_MAVLINK_GIT_TAG
-    "87da370c02e40f6f9a2eacf1b162d7f07e640467"
-    CACHE STRING "MAVLink repository commit/tag"
-)
+include("${CMAKE_CURRENT_LIST_DIR}/modules/MavlinkGitTag.cmake")
+qgc_set_mavlink_git_tag_default("380af1bdc17ccff2d5ed5073461c7227020ec211")
 set(QGC_MAVLINK_DIALECT
     "all"
     CACHE STRING "MAVLink dialect"
@@ -200,6 +182,9 @@ option(QGC_DISABLE_APM_PLUGIN_FACTORY "Disable ArduPilot plugin factory" OFF)
 
 # PX4 Plugin
 option(QGC_DISABLE_PX4_PLUGIN_FACTORY "Disable PX4 plugin factory" OFF)
+
+# Betaflight Plugin
+option(QGC_DISABLE_BETAFLIGHT_PLUGIN_FACTORY "Disable Betaflight plugin factory" OFF)
 
 # ============================================================================
 # Platform-Specific Configuration
@@ -276,24 +261,15 @@ set(QGC_IOS_TARGETED_DEVICE_FAMILY
 # explicitly via -D (see deploy/docker/entrypoint.sh), which overrides the cache.
 include(LinuxDistro)
 
-# Fedora/Arch glibc exceeds the AppImage floor (appimagelint noise there); native
-# package generator follows the distro (DEB/RPM via CPack, Arch via makepkg).
-set(_qgc_appimagelint_default ON)
+# The native package generator follows the distro (DEB/RPM via CPack, Arch via makepkg).
 set(_qgc_cpack_default "")
 if(QGC_LINUX_DISTRO_FAMILY STREQUAL "debian")
     set(_qgc_cpack_default "DEB")
 elseif(QGC_LINUX_DISTRO_FAMILY STREQUAL "rhel")
-    set(_qgc_appimagelint_default OFF)
     set(_qgc_cpack_default "RPM")
-elseif(QGC_LINUX_DISTRO_FAMILY STREQUAL "arch")
-    set(_qgc_appimagelint_default OFF)
 endif()
 
 option(QGC_CREATE_APPIMAGE "Create AppImage package after build" ON)
-option(
-    QGC_RUN_APPIMAGELINT "Run the appimagelint distro-compatibility check after AppImage creation"
-    ${_qgc_appimagelint_default}
-)
 set(QGC_APPIMAGE_ICON_256_PATH
     "${CMAKE_SOURCE_DIR}/deploy/linux/QGroundControl_256.png"
     CACHE FILEPATH "AppImage 256x256 icon path"
@@ -334,6 +310,7 @@ set(QGC_CPACK_GENERATOR
     CACHE STRING "Optional CPack generator for the qgc-package target (alongside the default installer)"
 )
 set_property(CACHE QGC_CPACK_GENERATOR PROPERTY STRINGS ${_qgc_cpack_strings})
+option(QGC_NSIS_COMPRESS "Compress the Windows NSIS installer (OFF packages minutes faster, into about three times the size)" ON)
 
 # ----------------------------------------------------------------------------
 # Windows Platform

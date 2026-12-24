@@ -9,37 +9,58 @@
 #include "QGCVideoStreamInfo.h"
 #include "VideoDecoderOptions.h"
 #include "VideoSettings.h"
+#include "VideoStreamUri.h"
 
 namespace {
-
-// Stall timeout of every stream but RTSP, whose timeout is a setting.
-constexpr std::chrono::seconds kNonRtspStreamTimeout{3};
 
 QString addressWithScheme(QLatin1StringView scheme, const QString& address)
 {
     return address.isEmpty() ? QString() : (scheme + address);
 }
 
-/// A camera advertises a UDP or MPEG-TS stream as either a URI or just the port to listen on.
-QString listenUriWithScheme(QLatin1StringView scheme, const QString& uriOrPort)
+/// The URI, of @p scheme, for a UDP or MPEG-TS stream a camera advertises as the port to listen on or as a URI, which
+/// names the stream udp:// or by one of QGC's own schemes. A value that is neither is returned as it is, for the
+/// receiver to turn down and report.
+QString listenUri(QLatin1StringView scheme, const QString& advertised)
 {
-    return uriOrPort.contains(scheme) ? uriOrPort : (scheme + QStringLiteral("0.0.0.0:") + uriOrPort);
+    bool isNumber = false;
+    const int port = advertised.toInt(&isNumber);
+    if (isNumber) {
+        return VideoStreamUri::isValidPort(port) ? QStringLiteral("%1://0.0.0.0:%2").arg(scheme).arg(port) : advertised;
+    }
+
+    QUrl url(advertised);
+    const std::optional<VideoStreamUri::Transport> transport = VideoStreamUri::transportFor(url);
+    if (!transport || !VideoStreamUri::listens(*transport) || !VideoStreamUri::isValidPort(url.port())) {
+        return advertised;
+    }
+    url.setScheme(scheme);
+    if (url.host().isEmpty()) {
+        url.setHost(QStringLiteral("0.0.0.0"));
+    }
+    return url.toString();
+}
+
+/// QGC's scheme for an RTP stream over UDP. The encoding is an extension field that a camera with an older dialect
+/// doesn't send: mavlink-camera-manager names an H.265 stream udp265:// instead.
+QLatin1StringView rtpUdpScheme(const QGCVideoStreamInfo& streamInfo)
+{
+    const bool namedH265 = (streamInfo.encoding() == VIDEO_STREAM_ENCODING_UNKNOWN) && streamInfo.uri().startsWith(QLatin1StringView("udp265://"), Qt::CaseInsensitive);
+    return ((streamInfo.encoding() == VIDEO_STREAM_ENCODING_H265) || namedH265) ? QLatin1StringView("udp265") : QLatin1StringView("udp");
 }
 
 QString autoStreamUri(const QGCVideoStreamInfo& streamInfo)
 {
     const QString uri = streamInfo.uri();
     switch (streamInfo.type()) {
-        case VIDEO_STREAM_TYPE_RTPUDP:
-            return (streamInfo.encoding() == VIDEO_STREAM_ENCODING_H265)
-                       ? listenUriWithScheme(QLatin1StringView("udp265://"), uri)
-                       : listenUriWithScheme(QLatin1StringView("udp://"), uri);
-        case VIDEO_STREAM_TYPE_MPEG_TS:
-            return listenUriWithScheme(QLatin1StringView("mpegts://"), uri);
-        case VIDEO_STREAM_TYPE_RTSP:
-        case VIDEO_STREAM_TYPE_TCP_MPEG:
-        default:
-            return uri;
+    case VIDEO_STREAM_TYPE_RTPUDP:
+        return listenUri(rtpUdpScheme(streamInfo), uri);
+    case VIDEO_STREAM_TYPE_MPEG_TS:
+        return listenUri(QLatin1StringView("mpegts"), uri);
+    case VIDEO_STREAM_TYPE_RTSP:
+    case VIDEO_STREAM_TYPE_TCP_MPEG:
+    default:
+        return uri;
     }
 }
 
@@ -63,18 +84,6 @@ constexpr ManualSource kManualSources[] = {
     {VideoSettings::videoSourceYuneecMantisG, "rtsp://192.168.42.1:554/live", nullptr},
     {VideoSettings::videoSourceHerelinkAirUnit, "rtsp://192.168.0.10:8554/H264Video", nullptr},
     {VideoSettings::videoSourceHerelinkHotspot, "rtsp://192.168.43.1:8554/fpv_stream", nullptr},
-};
-
-struct TransportName
-{
-    const char* scheme;
-    const char* name;
-};
-
-/// Every URI scheme autoStreamUri() and kManualSources produce.
-constexpr TransportName kTransportNames[] = {
-    {"rtsp", "RTSP"},          {"rtsps", "RTSP"},      {"udp", "RTP/UDP (H.264)"}, {"udp265", "RTP/UDP (H.265)"},
-    {"mpegts", "MPEG-TS/UDP"}, {"tcp", "MPEG-TS/TCP"},
 };
 
 const ManualSource* findManualSource(const QString& videoSource)
@@ -108,28 +117,44 @@ VideoStreamResolver::Settings VideoStreamResolver::snapshot(VideoSettings* video
     settings.rtspUrl = videoSettings->rtspUrl()->rawValue().toString();
     settings.rtspTimeoutSec = videoSettings->rtspTimeout()->rawValue().toUInt();
     settings.lowLatency = videoSettings->lowLatencyMode()->rawValue().toBool();
-    settings.rtpJitterLatencyMs = static_cast<int>(
-        std::min(videoSettings->rtpJitterLatencyMs()->rawValue().toUInt(), static_cast<uint>(INT_MAX)));
+    settings.rtpJitterLatencyMs = static_cast<int>(std::min(videoSettings->rtpJitterLatencyMs()->rawValue().toUInt(), static_cast<uint>(INT_MAX)));
+    settings.audio = videoSettings->audioEnabled()->rawValue().toBool();
+    settings.softwareDecoderThreads = videoSettings->softwareDecoderThreads()->rawValue().toInt();
     settings.autoReconnect = videoSettings->rtspAutoReconnect()->rawValue().toBool();
+    settings.acceptSelfSignedCertificates = videoSettings->acceptSelfSignedCertificates()->rawValue().toBool();
+    settings.trustedCertificates = videoSettings->trustedCertificates()->rawValue().toString();
     settings.conversionElement = videoSettings->videoConversionElement()->rawValue().toString().toUtf8();
-    settings.disablePixelAspectRatio = videoSettings->disablePixelAspectRatio()->rawValue().toBool();
+    settings.forcedAspectRatio = VideoSettings::aspectRatioOf(videoSettings->forcedAspectRatio()->rawValue().toInt());
+    settings.rotation = videoSettings->videoRotation()->rawValue().toInt();
     settings.forceCpuVideoPath = videoSettings->forceCpuVideoPath()->rawValue().toBool();
-    settings.forceVideoDecoder = videoSettings->forceVideoDecoder()->rawValue().toInt();
+    settings.forceVideoDecoder = videoDecoderOptionFromSetting(videoSettings->forceVideoDecoder()->rawValue().toInt());
     return settings;
 }
 
-VideoReceiver::DisplayConfig VideoStreamResolver::displayConfig(const Settings& settings)
+double VideoStreamResolver::forcedAspectRatio(const Settings& settings, const QGCVideoStreamInfo* streamInfo, Role role)
+{
+    if ((role != Role::Primary) || isAutoStream(streamInfo) || (settings.forcedAspectRatio <= 0)) {
+        return 0.0;
+    }
+    const bool sideways = (rotation(settings, streamInfo, role) % 180) != 0;
+    return sideways ? (1.0 / settings.forcedAspectRatio) : settings.forcedAspectRatio;
+}
+
+int VideoStreamResolver::rotation(const Settings& settings, const QGCVideoStreamInfo* streamInfo, Role role)
+{
+    return ((role == Role::Primary) && !isAutoStream(streamInfo)) ? settings.rotation : 0;
+}
+
+VideoReceiver::DisplayConfig VideoStreamResolver::displayConfig(const Settings& settings, const QGCVideoStreamInfo* streamInfo, Role role)
 {
     return {
         .conversionElement = settings.conversionElement,
-        .disablePixelAspectRatio = settings.disablePixelAspectRatio,
-        .gpuZeroCopy =
-            !settings.forceCpuVideoPath && (settings.forceVideoDecoder != VideoDecoder::ForceVideoDecoderSoftware),
+        .disablePixelAspectRatio = forcedAspectRatio(settings, streamInfo, role) > 0,
+        .gpuZeroCopy = !settings.forceCpuVideoPath && (settings.forceVideoDecoder != VideoDecoderOption::Software),
     };
 }
 
-std::optional<VideoReceiver::Config> VideoStreamResolver::resolve(const Settings& settings,
-                                                                  const QGCVideoStreamInfo* streamInfo, Role role)
+std::optional<VideoReceiver::Config> VideoStreamResolver::resolve(const Settings& settings, const QGCVideoStreamInfo* streamInfo, Role role)
 {
     QString uri;
     if (isAutoStream(streamInfo)) {
@@ -143,12 +168,21 @@ std::optional<VideoReceiver::Config> VideoStreamResolver::resolve(const Settings
 
     VideoReceiver::Config config;
     config.uri = uri;
-    config.timeout = uri.startsWith(QLatin1StringView("rtsp"), Qt::CaseInsensitive)
-                         ? std::chrono::seconds(settings.rtspTimeoutSec)
-                         : kNonRtspStreamTimeout;
+    // Only RTSP's stall timeout is a setting: the other streams keep the receiver's default.
+    if (VideoStreamUri::transportFor(QUrl(uri)) == VideoStreamUri::Transport::Rtsp) {
+        config.timeout = std::chrono::seconds(settings.rtspTimeoutSec);
+    }
     config.lowLatency = settings.lowLatency;
     config.rtpJitterLatencyMs = settings.rtpJitterLatencyMs;
+    // One stream heard at a time: the tiles stay silent.
+    config.audio = settings.audio && (role == Role::Primary);
+    config.softwareDecoderThreads = settings.softwareDecoderThreads;
     config.autoReconnect = settings.autoReconnect;
+    // Left out of any other stream's config, which would restart as the setting changes.
+    if (const QString endpoint = StreamCertificateTrust::endpoint(QUrl(uri)); settings.acceptSelfSignedCertificates && !endpoint.isEmpty()) {
+        config.acceptSelfSignedCertificate = true;
+        config.trustedCertificate = StreamCertificateTrust::trustedDigest(settings.trustedCertificates, endpoint);
+    }
     return config;
 }
 
@@ -164,11 +198,24 @@ bool VideoStreamResolver::isNetworkSource(const QString& videoSource)
 
 QString VideoStreamResolver::transportName(const QString& uri)
 {
-    const QString scheme = QUrl(uri).scheme();
-    for (const TransportName& transport : kTransportNames) {
-        if (scheme.compare(QLatin1StringView(transport.scheme), Qt::CaseInsensitive) == 0) {
-            return QString::fromLatin1(transport.name);
-        }
+    using VideoStreamUri::Transport;
+
+    const QUrl url(uri);
+    const std::optional<Transport> transport = VideoStreamUri::transportFor(url);
+    if (!transport) {
+        return url.scheme().toUpper();
     }
-    return scheme.toUpper();
+    switch (*transport) {
+    case Transport::Rtsp:
+        return QStringLiteral("RTSP");
+    case Transport::RtpUdpH264:
+        return QStringLiteral("RTP/UDP (H.264)");
+    case Transport::RtpUdpH265:
+        return QStringLiteral("RTP/UDP (H.265)");
+    case Transport::MpegTsUdp:
+        return QStringLiteral("MPEG-TS/UDP");
+    case Transport::MpegTsTcp:
+        return QStringLiteral("MPEG-TS/TCP");
+    }
+    return QString();
 }

@@ -6,13 +6,25 @@
 target_sources(
     QGCUnitTests
     PRIVATE
-        TerrainQueryTest.cc
-        TerrainQueryTest.h
-        TerrainTileTest.cc
-        TerrainTileTest.h
+        ScriptedTerrainDataMonitor.h
 )
 
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(QGCUnitTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_qgc_test(TerrainQueryTest LABELS Integration Terrain)
-add_qgc_test(TerrainTileTest LABELS Unit Terrain)
+qt_add_resources(
+    ${CMAKE_PROJECT_NAME} "TerrainTest_res"
+    PREFIX "/unittest"
+    FILES
+        TerrainTile_13_558_3635.png
+)
+
+add_qgc_test_suites(
+    TerrainDataMonitorTest
+    TerrainTileTest
+    LABELS Unit Terrain
+)
+add_qgc_test_suites(
+    TerrainElevationTest
+    TerrainTileLoaderTest
+    LABELS Integration Terrain
+)

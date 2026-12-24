@@ -2,12 +2,12 @@
 
 This page highlights user-facing changes since the last stable release (V5.1).
 
-## GeoMap Engine (Tech Preview)
+## Fly View Map
 
-A new experimental map engine that renders a single, seamless 2D/3D map: your selected map imagery draped over real terrain elevation, with Google Earth-style camera controls.
-When enabled it replaces the Fly View map, displaying vehicles, the planned mission, the flown flight path, launch and ground station locations in true 3D.
-Map click actions are available in 2D mode only (3D is view-only for now), and the goal is for the engine to eventually replace all map usage in QGroundControl.
-It is disabled by default — see [GeoMap Engine (Tech Preview)](../fly_view/geoview.md) for how to enable it and full details.
+Fly View now uses the GeoMap 2D/3D map, with your selected map imagery draped over terrain elevation and Google Earth-style camera controls.
+It displays vehicles, the active vehicle's mission, the flown flight path, and launch and ground station locations.
+With several vehicles connected, only the active vehicle's mission is drawn, where the earlier map drew the mission of every vehicle.
+Map click actions work in both 2D and 3D. See [Fly View Map](../fly_view/geoview.md) for details.
 
 ## Fly View
 
@@ -28,9 +28,100 @@ The red count of critical messages on the **Flight Status** indicator is replace
 It combines unread vehicle messages, health and arming checks, and an incomplete pre-flight checklist, so it stays shown until those issues are resolved, not just until messages are marked read.
 See [Flight Status Badges](../fly_view/fly_view_toolbar.md#flight-status-badges) for details.
 
+## Minimum Supported Firmware Versions
+
+QGroundControl now supports PX4 1.14 and ArduPilot 4.5 (ArduCopter, ArduPlane, ArduRover and ArduSub), and newer versions of each.
+A vehicle with older firmware still connects, but a warning that its version is unsupported and untested is shown.
+Workarounds for older versions are removed, so some setup pages and commands may no longer work correctly with them.
+See [Supported Firmware Versions](supported_firmware.md) for details.
+
+## Vehicle Setup
+
+### Firmware Update
+
+Updating firmware now takes you through four steps on one page: **Connect**, **Choose**, **Review** and **Install**.
+You can see the stable, beta and development versions for your board side by side, and check what will be installed before anything on the device is changed.
+The release notes of the selected version are shown next to it.
+If the installation fails, the page tells you whether the old firmware was erased and what to do next.
+See [Loading Firmware](../setup_view/firmware.md) for details.
+
+### Betaflight Safety Overview
+
+The Betaflight Safety overview now includes geofence status and action alongside ground station and autopilot link-loss actions.
+Disabled actions and geofences are muted; an enabled geofence shows whether it lands or returns home.
+See [Safety (Betaflight)](../setup_view/betaflight/safety.md) for details.
+
+## Maps
+
+### iOS: Clear the Map Cache After Updating
+
+Map tiles cached by V5.1 on iOS are stored under different map type numbers than this version uses.
+After updating, the map can show tiles of a different map type than the one selected, and offline tile sets are listed under the wrong map type.
+Terrain elevation is not affected.
+
+To fix this, delete the cache once: in **Application Settings > Maps**, under **Offline Maps**, open **Default Tile Set** and press **Delete**.
+This also deletes the tile sets you created, so download those again afterwards.
+See [Maps](../settings_view/maps.md#offline-maps) for details. Other platforms are not affected.
+
+### Import Zipped Tile Sets
+
+**Import** under **Offline Maps** now also takes a ZIP archive that contains an exported tile set file, so you no longer have to unpack it first.
+See [Maps](../settings_view/maps.md#offline-maps) for details.
+
+### Max Memory Cache Setting Removed
+
+The **Max memory cache** setting is removed from the Maps settings. It applied to the earlier map only.
+
+### Terrain Elevation From QGroundControl's Own Terrain Tiles
+
+Terrain heights for mission planning, the terrain profile and the terrain sent to a vehicle now come from QGroundControl's own terrain tiles, built from the Copernicus DEM. The GeoMap engine renders from the same tiles.
+
+- **Planned heights can change.** A height is now interpolated between the data points around it, where it used to be that of the nearest 30 m cell, and the earlier source differs from the Copernicus DEM on steep terrain. On flat and moderate terrain heights stay within about a meter. On very steep terrain they can move by 10 m or more: check existing plans that use terrain heights there.
+- **The Elevation Provider setting is removed.** There is one source of terrain elevation.
+- **Offline elevation tile sets serve planning.** **Fetch elevation data** in a new offline tile set downloads these tiles, which give mission planning, a vehicle's terrain and the GeoMap engine their terrain without an internet connection.
+- **Elevation tile sets from V5.1 are removed.** They hold data of the earlier source. The first start of this version removes them and names them in a message: create them again.
+
+See [Offline Terrain Elevation](../settings_view/maps.md#offline-terrain-elevation) for details.
+
+## Telemetry Logs
+
+### Log Files Named for Flight Start
+
+Telemetry logs (`.tlog`) are now named for the time recording started, instead of the time the log was saved at disconnect.
+See [Telemetry Logs from Vehicle](../settings_view/general.md#telemetry_logs) for details.
+
 ## Custom Builds
+
+### Fly View Map Items
+
+`QGCCorePlugin::customMapItems` is removed, because Fly View no longer displays QtLocation map items.
+Custom builds must provide GeoMap items through `customGeoMapItems` and replace any custom layer code that adds QtLocation items directly to the map.
+See [Fly View Customization](../../qgc-dev-guide/custom_build/fly_view.md#map-items).
+
+### Qt Location Map Removed
+
+The `FlightMap` QML control and the `QGroundControl` Qt Location map plugin are removed: every map in QGC is now a GeoMap.
+Custom QML which uses `FlightMap`, or a Qt Location `Map` with `Plugin { name: "QGroundControl" }`, must move to `GeoMapView` (`src/GeoMap/GeoMapView.qml`), and its Qt Location map items to GeoMap items.
+The `HeightIndicator` QML control is removed with it: `GeoMapMissionHeightBadge` (`src/GeoMap/GeoMapMissionHeightBadge.qml`) is its GeoMap equivalent.
+`QGeoFileTileCacheQGC` and `QGeoTileFetcherQGC` are removed as well: custom C++ uses `QGCMapEngine::cacheTile`, `QGCMapEngine::createFetchTileTask` and `UrlFactory::getNetworkRequest`.
+The map tile code moved from `src/QtLocationPlugin` to `src/MapTiles`. Its log categories are now named `MapTiles.*`, and the `UrlFactory` functions lost the `Qt` in their names (`getQtMapIdFromProviderType` is `getMapIdFromProviderType`, `getMapProviderFromQtMapId` is `getMapProviderFromMapId`, `getProviderTypeFromQtMapId` is `getProviderTypeFromMapId`).
+
+### Terrain Query Classes Replaced
+
+`TerrainAtCoordinateQuery`, `TerrainPathQuery`, `TerrainPolyPathQuery` and `TerrainAreaQuery` are removed, along with the `elevationMapProvider` setting and `QGroundControl.elevationProviderName`.
+Custom code that needs terrain heights uses `TerrainElevation` (`src/Terrain/TerrainElevation.h`): `requestHeights` and `requestPathHeights` answer through a callback, and `heightsIfLoaded` answers at once.
 
 ### Custom Settings Pages
 
 Custom builds can now add their own pages to Application Settings, and replace, reposition, or remove the stock pages, using the same JSON-driven page generation as regular QGC — no hand-written settings QML required.
 See [Generated Settings Pages](../../qgc-dev-guide/views/settings_generation.md#custom-build-settings-pages) in the developer guide for details.
+
+### Compression API
+
+- `namespace Compression` (`Compression.h`) replaces `QGCCompression`.
+  It decompresses a stream with `decompressFileToFile()`, `decompressFileToMemory()` and `decompressDataToMemory()`, and extracts an archive with `extractArchive()`.
+  Each returns a `Compression::Outcome` in place of a `bool` or the data and `lastError()`, and every read into memory takes a size limit.
+  The functions of `CompressionJob` run an extraction or a decompression on a worker thread, as a `BackgroundJob`.
+- `QGCArchiveWatcher`, `QGCArchiveModel`, `QGCArchiveFile`, `QGCDecompressDevice` and `QGCArchiveDeviceBase` are removed, and so are archive listing, and the archive functions and properties of `FTPController`.
+- The build options `QGC_ENABLE_ZSTD`, `QGC_ENABLE_LZMA` (legacy `.lzma` streams), `QGC_ENABLE_7ZIP` and `QGC_ENABLE_TAR` are new and off by default, like `QGC_ENABLE_BZIP2` and `QGC_ENABLE_LZ4`: a default build reads gzip, xz and ZIP only.
+- `QGC_USE_SYSTEM_LIBS` now uses an installed zlib, liblzma or libarchive that is at least as new as QGroundControl needs, where it built the bundled copy without a word.

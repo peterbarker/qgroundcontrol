@@ -2,7 +2,8 @@
 """Verify QGroundControl executable with a boot test.
 
 Resolves paths, sets permissions, and runs the binary with --simple-boot-test (offscreen, or under
-xvfb-run for AppImages on Linux without a display). With --type dmg, attaches the disk image,
+xvfb-run for AppImages on Linux without a display). With --type appimage, first audits the system
+library versions its files need (appimage_abi_audit.py). With --type dmg, attaches the disk image,
 audits the app bundle inside it (macho_bundle_audit.py: code signature, and every library its
 Mach-O files load), boot-tests it, and detaches it.
 
@@ -51,6 +52,7 @@ from common.gh_actions import (
 from common.markdown import code_block, code_span, summary_section
 from common.proc import output_text, run_captured, wait_until
 
+from ci.packaging.appimage_abi_audit import audit_appimage
 from ci.packaging.macho_bundle_audit import audit_bundle
 
 if TYPE_CHECKING:
@@ -313,8 +315,9 @@ def _describe_exit_code(code: int) -> str:
 def _step_exit_code(code: int) -> int:
     """Return *code* when a shell can report it, else 1.
 
-    Python 3.10 on Windows exits with -1 for a SystemExit code above 2**31, such as 0xC0000005, and
-    the step's MSYS bash reports any exit status of 0xC0000000 or more except a few as 127.
+    Before 3.13, Python on Windows exits with -1 for a SystemExit code above 2**31, such as
+    0xC0000005, and the step's MSYS bash reports any exit status of 0xC0000000 or more except a few
+    as 127.
     """
     return code if 0 <= code <= 0xFF else 1
 
@@ -728,6 +731,8 @@ def main(argv: list[str] | None = None) -> int:
     output = ""
     audited = True
     if args.exe_type != "dmg":
+        if args.exe_type == "appimage":
+            audited = audit_appimage(package)
         code, output = _verify(package, args, diagnostics)
     else:
         try:

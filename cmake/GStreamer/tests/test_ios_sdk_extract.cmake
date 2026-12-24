@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
-# Runs the iOS SDK acquisition in script mode against a pinned stand-in for the 1.28.8+ xcframework tarball: only the
+# Runs the iOS SDK acquisition in script mode against a pinned stand-in for the xcframework tarball: only the
 # xcframework's Info.plist and iOS slices are extracted, and each slice resolves to its merged archive and headers.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/..")
-include("${CMAKE_CURRENT_LIST_DIR}/_assert.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../tests/_assert.cmake")
 include(Acquire)
 include("${CMAKE_CURRENT_LIST_DIR}/../platform/IOS.cmake")
 
@@ -20,17 +20,13 @@ foreach(_slice IN ITEMS ios-arm64 ios-arm64_x86_64-simulator tvos-arm64 tvos-arm
     file(WRITE "${_xcfw}/${_slice}/Headers/gst/gst.h" "")
 endforeach()
 file(MAKE_DIRECTORY "${_cache_dir}")
-execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E tar cJf "${_archive}" .gitignore GStreamer.xcframework
-    WORKING_DIRECTORY "${_sandbox}/src" COMMAND_ERROR_IS_FATAL ANY
-)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cJf "${_archive}" .gitignore GStreamer.xcframework WORKING_DIRECTORY "${_sandbox}/src" COMMAND_ERROR_IS_FATAL ANY)
 file(SHA256 "${_archive}" _hash)
-set(QGC_BUILD_CONFIG_CONTENT
-    "{\"gstreamer\":{\"checksums\":{\"${QGC_GST_REQUESTED_VERSION}\":{\"ios\":\"${_hash}\"}}}}"
-)
+qgc_test_build_config(${QGC_GST_REQUESTED_VERSION} ios ${_hash})
 
-_qgc_gst_acquire_ios_sdk(_expanded)
-qgc_test_assert_streq("expanded dir" "${_cache_dir}/sdk/expanded" "${_expanded}")
+_qgc_gst_acquire_ios_sdk(_acquired)
+set(_expanded "${_cache_dir}/sdk/expanded")
+qgc_test_assert_streq("acquired xcframework" "${_expanded}/GStreamer.xcframework" "${_acquired}")
 file(
     GLOB_RECURSE _extracted
     RELATIVE "${_expanded}"
@@ -39,9 +35,7 @@ file(
 list(SORT _extracted)
 set(_expected_files "GStreamer.xcframework/Info.plist")
 foreach(_slice IN ITEMS ios-arm64 ios-arm64_x86_64-simulator)
-    list(APPEND _expected_files "GStreamer.xcframework/${_slice}/Headers/gst/gst.h"
-         "GStreamer.xcframework/${_slice}/libGStreamer.a"
-    )
+    list(APPEND _expected_files "GStreamer.xcframework/${_slice}/Headers/gst/gst.h" "GStreamer.xcframework/${_slice}/libGStreamer.a")
 endforeach()
 qgc_test_assert_streq("extracted files" "${_expected_files}" "${_extracted}")
 qgc_test_pass("iOS xcframework tarball extraction skips tvOS")

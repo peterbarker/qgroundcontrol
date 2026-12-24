@@ -5,32 +5,50 @@
 
 include_guard(GLOBAL)
 
-# _qgc_gst_header_version(<include_dir> <out_var>)
-# Returns the SDK's <major>.<minor>.<micro> from the GST_VERSION_MAJOR/MINOR/MICRO defines of gst/gstversion.h under
-# <include_dir> or its gstreamer-1.0 subdirectory, which every SDK has, or "" when there is no such header.
-function(_qgc_gst_header_version include_dir out_var)
-    set(_version "")
-    foreach(_header IN ITEMS "${include_dir}/gst/gstversion.h" "${include_dir}/gstreamer-1.0/gst/gstversion.h")
-        if(NOT EXISTS "${_header}")
-            continue()
+# _qgc_gst_define_version(<prefix> <out_var> <header>...)
+# Sets <out_var> to the <major>.<minor>.<micro> of the <prefix>_MAJOR, <prefix>_MINOR and <prefix>_MICRO defines in those
+# <header>s that exist, the first of each, or "" unless all three are there.
+function(_qgc_gst_define_version prefix out_var)
+    set(_defines "")
+    foreach(_header IN LISTS ARGN)
+        if(EXISTS "${_header}")
+            file(STRINGS "${_header}" _lines REGEX "^#define ${prefix}_(MAJOR|MINOR|MICRO) +\\(?[0-9]+")
+            list(APPEND _defines ${_lines})
         endif()
-        file(STRINGS "${_header}" _defines REGEX "^#define GST_VERSION_(MAJOR|MINOR|MICRO) \\([0-9]+\\)")
-        set(_parts "")
-        foreach(_part IN ITEMS MAJOR MINOR MICRO)
-            if(_defines MATCHES "#define GST_VERSION_${_part} \\(([0-9]+)\\)")
-                list(APPEND _parts "${CMAKE_MATCH_1}")
-            endif()
-        endforeach()
-        list(LENGTH _parts _count)
-        if(_count EQUAL 3)
-            list(JOIN _parts "." _version)
-        endif()
-        break()
     endforeach()
+    set(_parts "")
+    foreach(_part IN ITEMS MAJOR MINOR MICRO)
+        if(_defines MATCHES "#define ${prefix}_${_part} +\\(?([0-9]+)")
+            list(APPEND _parts "${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+    list(LENGTH _parts _count)
+    if(NOT _count EQUAL 3)
+        set(_parts "")
+    endif()
+    list(JOIN _parts "." _version)
     set(${out_var}
         "${_version}"
         PARENT_SCOPE
     )
+endfunction()
+
+# _qgc_gst_header_version(<include_dir> <out_var>)
+# Sets <out_var> to the SDK's version from gst/gstversion.h under <include_dir> or its gstreamer-1.0 subdirectory, which
+# every SDK has, or "" when there is no such header.
+# cmake-lint: disable=C0103,E1121
+function(_qgc_gst_header_version include_dir out_var)
+    _qgc_gst_define_version(GST_VERSION ${out_var} "${include_dir}/gst/gstversion.h" "${include_dir}/gstreamer-1.0/gst/gstversion.h")
+    return(PROPAGATE ${out_var})
+endfunction()
+
+# _qgc_gst_libavcodec_header_version(<include_dir> <out_var>)
+# Sets <out_var> to libavcodec's version, that of its pkg-config file, from its headers under <include_dir>, or "" without
+# them. For an SDK without pkg-config files (iOS).
+# cmake-lint: disable=C0103,E1121
+function(_qgc_gst_libavcodec_header_version include_dir out_var)
+    _qgc_gst_define_version(LIBAVCODEC_VERSION ${out_var} "${include_dir}/libavcodec/version_major.h" "${include_dir}/libavcodec/version.h")
+    return(PROPAGATE ${out_var})
 endfunction()
 
 # _qgc_gst_select_sdk_root(<out_root> <out_auto> <user_root> <requested_version>)
@@ -114,16 +132,4 @@ function(_qgc_gst_refresh_sdk_cache fingerprint)
         "${fingerprint}"
         CACHE INTERNAL "GStreamer SDK identity the cached probe results belong to"
     )
-endfunction()
-
-# _qgc_gst_drop_legacy_pkg_config_args()
-# Configures before the derived pkg-config flags became a normal variable FORCE-cached them into
-# PKG_CONFIG_ARGN, where they would outlive the SDK they describe (a stale --define-variable=prefix
-# after a version bump); strip exactly those flags from the cached value.
-function(_qgc_gst_drop_legacy_pkg_config_args)
-    set(_args "$CACHE{PKG_CONFIG_ARGN}")
-    list(FILTER _args EXCLUDE REGEX "^--(static|dont-define-prefix|define-variable=(prefix|libdir|includedir)=.*)$")
-    if(NOT "${_args}" STREQUAL "$CACHE{PKG_CONFIG_ARGN}")
-        set_property(CACHE PKG_CONFIG_ARGN PROPERTY VALUE "${_args}")
-    endif()
 endfunction()

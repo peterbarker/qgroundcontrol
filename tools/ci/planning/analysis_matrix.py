@@ -44,7 +44,6 @@ DISPATCH_FAMILIES = {
     "clang-tidy": "compiler",
     "qmllint": "qml",
     "iwyu": "iwyu",
-    "tsan": "tsan",
 }
 RESULT_CACHE_DIR = ".cache/analysis-results"
 SOURCE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx"})
@@ -68,8 +67,11 @@ FULL_SCAN_INPUTS = (
     "tools/analyzers/clazy.py",
     "tools/analyzers/compiler.py",
     "tools/analyzers/dependencies.py",
+    "tools/analyzers/reporting.py",
     "tools/analyzers/result_cache.py",
+    "tools/common/analysis_diagnostics.py",
     "tools/setup/build_clazy.py",
+    "tools/setup/install_analysis_tools.py",
     "tools/ci/runner/analysis_tools.py",
     # Generators of headers that analyzed sources include.
     "tools/common/io.py",
@@ -179,9 +181,7 @@ def scope(analyze_all: bool, path: str) -> tuple[str, list[str]]:
 
 
 def analysis_packages(family: str, llvm_version: str) -> str:
-    """Return the extra apt packages for a family; tsan builds with the default toolchain."""
-    if family == "tsan":
-        return ""
+    """Return the extra apt packages for a family."""
     # The runner image already ships these; listing them keeps other images working.
     packages = [f"clang-{llvm_version}", f"clang-tools-{llvm_version}"]
     if family == "iwyu":
@@ -190,13 +190,11 @@ def analysis_packages(family: str, llvm_version: str) -> str:
 
 
 def configure_args(family: str, llvm_version: str) -> list[str]:
-    """Return the Linux-debug configure arguments for a family; tsan keeps the default compiler.
+    """Return the Linux-debug configure arguments for a family.
 
     Compiler analysis builds only generated headers (IWYU also autogen), so it skips PCH,
     unity batches, and autogen's inherited link dependencies; qmllint keeps the full build.
     """
-    if family == "tsan":
-        return ["-DQGC_ENABLE_COVERAGE=OFF", "-DQGC_ENABLE_TSAN=ON"]
     args = [
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         "-DQGC_BUILD_TESTING=OFF",
@@ -283,7 +281,7 @@ def build_matrix(
     analyze_all: bool = True,
     profile_checks: bool = False,
 ) -> list[Leg]:
-    """Return one leg per manual tool, one full job for master pushes, or the PR's shards."""
+    """Return one leg per manual tool, a master push's full scan, or the PR's shards."""
     if event == "workflow_dispatch":
         return [
             dispatch_leg(
@@ -295,7 +293,7 @@ def build_matrix(
             )
         ]
     if event == "push":
-        # A single job saves one complete result cache for pull requests to restore.
+        # A single scan saves one complete result cache for pull requests to restore.
         return compiler_legs(1, "all", llvm_version)
     return compiler_legs(*pull_request_plan(root, base, head), llvm_version)
 
@@ -303,7 +301,10 @@ def build_matrix(
 def analysis_toolchain(root: Path) -> dict[str, str]:
     """Return the pinned analysis toolchain from build-config.json as step outputs."""
     config = load_build_config(find_build_config(root))
-    return {key: str(value) for key, value in config["analysis"].items()}
+    # Per-architecture pins (clang_tidy_sha256) are read by install_analysis_tools.py instead.
+    return {
+        key: str(value) for key, value in config["analysis"].items() if not isinstance(value, dict)
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

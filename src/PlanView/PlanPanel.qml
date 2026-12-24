@@ -33,21 +33,6 @@ Item {
     property int _incompleteCount:  0
     property int _lastItemCount:    0
 
-    /// Same node type names the tree view groups use
-    function selectLayer(nodeType) {
-        switch (nodeType) {
-        case "missionGroup":
-            selectTab(Logic.TabMission)
-            break
-        case "fenceGroup":
-            selectTab(Logic.TabFence)
-            break
-        case "rallyGroup":
-            selectTab(Logic.TabRally)
-            break
-        }
-    }
-
     function selectTab(tab) {
         if (tab === currentTab) {
             return
@@ -64,6 +49,23 @@ Item {
             _setTab(Logic.TabMission)
         }
         missionPage.openInspector()
+    }
+
+    /// Called when the user picks the breach return point on the map, which is only editable on the Fence tab
+    function showBreachReturnPoint() {
+        if (currentTab === Logic.TabFence) {
+            fencePage.selectEntry({ key: "breach", kind: "breach", index: 0 })
+            if (fencePage.selectedKind === "breach") {
+                fencePage.openInspector()
+            }
+        }
+    }
+
+    /// Called when the user picks a fence on the map, which selects it: like a row click, show its inspector
+    function showFenceInspector() {
+        if (currentTab === Logic.TabFence && fencePage.hasSelection) {
+            fencePage.openInspector()
+        }
     }
 
     function _setTab(tab) {
@@ -180,6 +182,8 @@ Item {
         }
 
         FenceTabPage {
+            id: fencePage
+
             planMasterController:   root.planMasterController
             editorMap:              root.editorMap
         }
@@ -187,6 +191,12 @@ Item {
         RallyTabPage {
             planMasterController: root.planMasterController
         }
+    }
+
+    // Disabled tab pills do not take mouse events, which would otherwise reach the map under the tabs
+    DeadMouseArea {
+        anchors.fill:   tabBar
+        z:              tabBar.z - 1
     }
 
     PlanPanelTabBar {

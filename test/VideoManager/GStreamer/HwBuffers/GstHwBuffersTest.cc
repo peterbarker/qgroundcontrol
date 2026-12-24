@@ -1,35 +1,28 @@
 #include "HwBuffers/GstHwBuffersTest.h"
 
-#ifdef QGC_GST_STREAMING
+#include <memory>
+#include <span>
+#include <thread>
 
 #include <gst/gst.h>
-#include <gst/video/gstvideometa.h>
-#include <memory>
-#include <rhi/qrhi.h>
-#include <span>
 
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QRect>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QScopeGuard>
 #include <QtMultimedia/QVideoFrame>
+#include <QtMultimedia/private/qvideoframe_p.h>
 #include <QtMultimedia/private/qvideotexturehelper_p.h>
 #include <QtQuick/QQuickWindow>
+#include <rhi/qrhi.h>
 
-#include "CpuVideoFramePool.h"
 #include "GStreamerTestHelpers.h"
 #include "GstContextBridgeBase.h"
 #include "GstHwPathRegistry.h"
 #include "GstHwPathTelemetry.h"
 #include "GstHwVideoBuffer.h"
-#include "GstHwVideoBufferFactory.h"
-#include "GstQgcFrameMap.h"
-#include "HwBuffers/common/HwBuffers.h"
-#include "gstqgc/GstQgcGpuBin.h"
-#include "gstqgc/GstQgcRenderTarget.h"
-#include "gstqgc/GstQgcVideoFormats.h"
+#include "HwBuffers/HwBuffers.h"
 #if defined(QGC_HAS_ANY_GPU_PATH)
-#include "GstHwImportPreflight.h"
 #include "QGCRhiCapture.h"
 #endif
 
@@ -53,6 +46,9 @@ public:
         primes = 0;
         clears = 0;
     }
+
+    /// As a device that reports its removal has its bridge do, on the thread it notifies on.
+    void removeDevice() { noteDeviceRemoved(); }
 
     int primes = 0;
     int clears = 0;
@@ -102,26 +98,48 @@ int s_testCacheResets = 0;
 
 const HwPathDescriptor kTestBridgePathA = {
     .path = HwVideoBufferPath::GlMemory,
-    .matches = [](GstMemory*, const HwVideoBufferContext&) { return false; },
+    .matches = [](GstMemory*) { return false; },
     .resetCaches = [] { ++s_testCacheResets; },
     .bridge = []() -> GstContextBridgeBase& { return testBridgeA(); },
 };
 
 const HwPathDescriptor kTestBridgePathB = {
-    .path = HwVideoBufferPath::Vulkan,
-    .matches = [](GstMemory*, const HwVideoBufferContext&) { return false; },
+    .path = HwVideoBufferPath::AHardwareBuffer,
+    .matches = [](GstMemory*) { return false; },
     .bridge = []() -> GstContextBridgeBase& { return testBridgeB(); },
 };
 
+/// True when @p element holds a context of @p contextType that a TestContextBridge built.
+bool holdsTestBridgeContext(GstElement* element, const char* contextType = kTestContextTypeA[0])
+{
+    const GStreamer::GstContextPtr context = GStreamer::adoptContext(gst_element_get_context(element, contextType));
+    return context && gst_structure_has_field(gst_context_get_structure(context.get()), "object");
+}
+
+GStreamer::GstElementPtr newPipeline()
+{
+    return GStreamer::adoptElement(GST_ELEMENT(gst_object_ref_sink(gst_pipeline_new(nullptr))));
+}
+
+/// Takes the next element message off @p pipeline's bus: whether it is the pipeline's own message @p name.
+bool nextElementMessageIs(GstElement* pipeline, const char* name)
+{
+    const GStreamer::GstBusPtr bus = GStreamer::adoptBus(gst_element_get_bus(pipeline));
+    const GStreamer::GstMessagePtr message = GStreamer::adoptMessage(gst_bus_pop_filtered(bus.get(), GST_MESSAGE_ELEMENT));
+    return message && gst_message_has_name(message.get(), name) && (GST_MESSAGE_SRC(message.get()) == GST_OBJECT(pipeline));
+}
+
+/// A new identity element in @p bin, which owns it; null when it couldn't be added.
+GstElement* addIdentityTo(GstElement* bin)
+{
+    GstElement* const element = gst_element_factory_make("identity", nullptr);
+    return (element && gst_bin_add(GST_BIN(bin), element)) ? element : nullptr;
+}
+
 }  // namespace
-#endif
 
 void GstHwBuffersTest::_testContextBridgeRegistry()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("No GPU path compiled in this build");
-#else
-
     testBridgeA().restart();
     testBridgeB().restart();
     const auto bridgeGuard = qScopeGuard([] {
@@ -130,50 +148,72 @@ void GstHwBuffersTest::_testContextBridgeRegistry()
     });
     const GstHwPathRegistry::ScopedPathsForTest paths({&kTestBridgePathA, &kTestBridgePathB});
 
-    GstElement* const identity = gst_element_factory_make("identity", nullptr);
-    QVERIFY(identity);
-    const GStreamer::GstElementPtr owner = GStreamer::adoptElement(GST_ELEMENT(gst_object_ref_sink(identity)));
-    GstElement* const element = owner.get();
-
-    // NEED_CONTEXT reaches the bridge owning the context type, and only that bridge primes.
-    GstMessage* needA = gst_message_new_need_context(GST_OBJECT(element), kTestContextTypeA[0]);
-    QCOMPARE(HwBuffers::onBusSyncMessage(needA), GST_BUS_DROP);
-    GstContext* deliveredA = gst_element_get_context(element, kTestContextTypeA[0]);
-    QVERIFY2(deliveredA, "Bridge A's context was not set on the requesting element");
-    gst_context_unref(deliveredA);
-    QCOMPARE(testBridgeA().primes, 1);
-    QCOMPARE(testBridgeB().primes, 0);
-
-    GstMessage* unknown = gst_message_new_need_context(GST_OBJECT(element), "qgc.test.context-unknown");
-    QCOMPARE(HwBuffers::onBusSyncMessage(unknown), GST_BUS_PASS);
-    gst_message_unref(unknown);
-
-    // A context query is answered through the same bridges; a primed bridge isn't primed again.
-    GstQuery* queryB = gst_query_new_context(kTestContextTypeB[0]);
-    QVERIFY(HwBuffers::answerSinkBinContextQuery(queryB));
-    GstContext* answeredB = nullptr;
-    gst_query_parse_context(queryB, &answeredB);
-    QVERIFY(answeredB);
-    QCOMPARE(QByteArray(gst_context_get_context_type(answeredB)), QByteArray(kTestContextTypeB[0]));
-    gst_query_unref(queryB);
-
-    GstQuery* queryA = gst_query_new_context(kTestContextTypeA[0]);
-    QVERIFY(HwBuffers::answerSinkBinContextQuery(queryA));
-    gst_query_unref(queryA);
+    // Every bridge sets its contexts on each new pipeline, and primes for the first only.
+    for (int i = 0; i < 2; ++i) {
+        const GStreamer::GstElementPtr pipeline = newPipeline();
+        HwBuffers::provideGraphicsContexts(pipeline.get());
+        QVERIFY(holdsTestBridgeContext(pipeline.get(), kTestContextTypeA[0]));
+        QVERIFY(holdsTestBridgeContext(pipeline.get(), kTestContextTypeB[0]));
+    }
     QCOMPARE(testBridgeA().primes, 1);
     QCOMPARE(testBridgeB().primes, 1);
+}
 
-    GstQuery* unknownQuery = gst_query_new_context("qgc.test.context-unknown");
-    QVERIFY(!HwBuffers::answerSinkBinContextQuery(unknownQuery));
-    gst_query_unref(unknownQuery);
-#endif
+void GstHwBuffersTest::_testPipelineHandsBridgeContextsToItsElements()
+{
+    testBridgeA().restart();
+    const auto bridgeGuard = qScopeGuard([] { testBridgeA().restart(); });
+    const GstHwPathRegistry::ScopedPathsForTest paths({&kTestBridgePathA});
+
+    const GStreamer::GstElementPtr pipeline = newPipeline();
+    HwBuffers::provideGraphicsContexts(pipeline.get());
+
+    // A bin built before it joins the pipeline, as the sink bin is, and an element added to it later, as decodebin3
+    // plugs a decoder: each takes the device from the pipeline, without asking the bridge.
+    GstElement* const bin = gst_bin_new(nullptr);
+    GstElement* const builtFirst = addIdentityTo(bin);
+    QVERIFY(builtFirst);
+    QVERIFY(gst_bin_add(GST_BIN(pipeline.get()), bin));
+    GstElement* const pluggedLater = addIdentityTo(bin);
+    GstElement* const sibling = addIdentityTo(pipeline.get());
+    QVERIFY(pluggedLater && sibling);
+    QVERIFY(holdsTestBridgeContext(builtFirst));
+    QVERIFY(holdsTestBridgeContext(pluggedLater));
+    QVERIFY(holdsTestBridgeContext(sibling));
+    QCOMPARE(testBridgeA().primes, 1);
+}
+
+void GstHwBuffersTest::_testRemovedDeviceIsToldToThePipelinesThatGotIt()
+{
+    testBridgeA().restart();
+    const auto bridgeGuard = qScopeGuard([] { testBridgeA().restart(); });
+    const GstHwPathRegistry::ScopedPathsForTest paths({&kTestBridgePathA});
+
+    // Two pipelines got the device when they were built, one did not.
+    const GStreamer::GstElementPtr first = newPipeline();
+    HwBuffers::provideGraphicsContexts(first.get());
+    const GStreamer::GstElementPtr second = newPipeline();
+    HwBuffers::provideGraphicsContexts(second.get());
+    const GStreamer::GstElementPtr bystander = newPipeline();
+    QVERIFY(!HwBuffers::graphicsDeviceLost());
+
+    // A device notifies of its removal on a thread of its own.
+    std::thread([] { testBridgeA().removeDevice(); }).join();
+    QVERIFY(HwBuffers::graphicsDeviceLost());
+    // The GUI thread drops the device and tells the pipelines, which hold elements that work on it.
+    QTRY_COMPARE_WITH_TIMEOUT(testBridgeA().clears, 1, TestTimeout::mediumMs());
+    QVERIFY(nextElementMessageIs(first.get(), HwBuffers::kGraphicsDeviceLostMessage));
+    QVERIFY(nextElementMessageIs(second.get(), HwBuffers::kGraphicsDeviceLostMessage));
+    QVERIFY(!nextElementMessageIs(bystander.get(), HwBuffers::kGraphicsDeviceLostMessage));
+
+    // Lost until the bridge has a device again.
+    QVERIFY(HwBuffers::graphicsDeviceLost());
+    QVERIFY(testBridgeA().prime());
+    QVERIFY(!HwBuffers::graphicsDeviceLost());
 }
 
 void GstHwBuffersTest::_testHwBufferLifecycleResetsNativeCaches()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("HwBuffers not compiled in this build (no GPU path enabled)");
-#else
     testBridgeA().restart();
     const auto bridgeGuard = qScopeGuard([] { testBridgeA().restart(); });
     s_testCacheResets = 0;
@@ -183,256 +223,67 @@ void GstHwBuffersTest::_testHwBufferLifecycleResetsNativeCaches()
     HwBuffers::resetCachedGpuResources();
     QCOMPARE(testBridgeA().clears, 1);
     QCOMPARE(s_testCacheResets, 1);
+}
 
-    const GStreamer::GErrorPtr ordinaryError = GStreamer::adoptError(
-        g_error_new_literal(GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_FAILED, "ordinary stream error"));
-    HwBuffers::onPipelineError(ordinaryError.get(), "debug");
-    QCOMPARE(testBridgeA().clears, 1);
-    QCOMPARE(s_testCacheResets, 1);
+void GstHwBuffersTest::_testGraphicsDeviceSettledUnderSoftwareSceneGraph()
+{
+    // Without a main window nothing waits for its device.
+    QVERIFY(HwBuffers::graphicsDeviceSettled());
 
-    const GStreamer::GErrorPtr deviceLostError =
-        GStreamer::adoptError(g_error_new_literal(GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_FAILED, "DEVICE_REMOVED"));
-    HwBuffers::onPipelineError(deviceLostError.get(), "debug");
-    QCOMPARE(testBridgeA().clears, 2);
-    QCOMPARE(s_testCacheResets, 2);
-
-    // A (re)starting pipeline must leave shared bridge objects and caches alone: another stream may be using them.
-    QVERIFY(testBridgeA().prime());
-    HwBuffers::onPipelineRestart();
-    QCOMPARE(testBridgeA().clears, 2);
-    QCOMPARE(s_testCacheResets, 2);
-    QVERIFY(testBridgeA().prime());
-    QCOMPARE(testBridgeA().primes, 2);
-#endif
+    // The scene graph backend is known once a window exists.
+    QQuickWindow window;
+    if (QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
+        QSKIP("Qt Quick renders through a QRhi here");
+    }
+    // The software scene graph publishes no device, and its threaded render loop never reports that it is up.
+    HwBuffers::connectMainWindow(&window);
+    QVERIFY(HwBuffers::graphicsDeviceSettled());
 }
 
 void GstHwBuffersTest::_testQGCRhiCaptureCacheLifecycle()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("QGCRhiCapture not compiled in this build (no GPU path enabled)");
-#else
-    // cachedRhi() returns nullptr before any window has been connected.
-    QVERIFY(!QGCRhiCapture::cachedRhi());
+    const std::unique_ptr<QRhi> rhi = GstTest::makeNullRhi();
+    QVERIFY(rhi);
 
-    // Create an offscreen window and connect it. The scene graph is never
-    // initialized here so cachedRhi() remains nullptr.
+    // The scene graph is never initialized here, so the Null QRhi's device stands in for the one its render thread
+    // would publish.
     auto* window = new QQuickWindow();
     QGCRhiCapture::connectWindow(window);
-    QVERIFY(!QGCRhiCapture::cachedRhi());
+    QGCRhiCapture::publishDeviceSnapshotForTest(rhi.get());
+    QCOMPARE(QGCRhiCapture::deviceSnapshot().backend.load(), static_cast<int>(QRhi::Null));
 
-    // Destroying the window must clear the cache (no dangling QRhi*).
+    // Destroying the window must withdraw the device (no dangling handles).
     delete window;
-    QVERIFY(!QGCRhiCapture::cachedRhi());
+    QCOMPARE(QGCRhiCapture::deviceSnapshot().backend.load(), -1);
+}
 #endif
-}
-
-void GstHwBuffersTest::_testPreflightVerdictsDroppedWithRhi()
-{
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("Import preflight not compiled in this build (no GPU path enabled)");
-#else
-    std::unique_ptr<QRhi> rhi = GstTest::makeNullRhi();
-    QVERIFY(rhi);
-    const QRhi* const address = rhi.get();
-    QVERIFY(GstHwImportPreflight::preflightOrRecord(rhi.get(), HwVideoBufferPath::DmaBuf,
-                                                    QVideoFrameFormat::Format_NV12, QSize(64, 64)));
-    QCOMPARE(GstHwImportPreflight::memoizedVerdictCountForTest(address), std::size_t(1));
-
-    // The next QRhi may be allocated at the same address; it must not inherit this one's verdicts.
-    rhi.reset();
-    QCOMPARE(GstHwImportPreflight::memoizedVerdictCountForTest(address), std::size_t(0));
-#endif
-}
-
-void GstHwBuffersTest::_testGpuBinPreferenceParse_data()
-{
-    QTest::addColumn<QByteArray>("value");
-    QTest::addColumn<int>("expectedMode");
-    QTest::addColumn<bool>("explicitChoice");
-    QTest::addColumn<bool>("warns");
-
-    const int glUpload = int(GstQgc::GpuBinMode::GlUpload);
-    const int directDmaBuf = int(GstQgc::GpuBinMode::DirectDmaBuf);
-    QTest::newRow("unset") << QByteArray() << glUpload << false << false;
-    QTest::newRow("glupload") << QByteArray("glupload") << glUpload << true << false;
-    QTest::newRow("dmabuf-padded-mixed-case") << QByteArray(" DmaBuf ") << directDmaBuf << true << false;
-    QTest::newRow("unknown") << QByteArray("vulkan") << glUpload << false << true;
-}
-
-void GstHwBuffersTest::_testGpuBinPreferenceParse()
-{
-#if !defined(QGC_GST_BIN_HAS_GLUPLOAD) || !defined(QGC_GST_BIN_HAS_DIRECT_DMABUF)
-    QSKIP("QGC_GST_GPU_BIN only selects a bin when both GPU bins are compiled");
-#else
-    QFETCH(QByteArray, value);
-    QFETCH(int, expectedMode);
-    QFETCH(bool, explicitChoice);
-    QFETCH(bool, warns);
-
-    if (warns) {
-        expectLogMessage("Video.GStreamer.GstQgcGpuBin", QtWarningMsg,
-                         QRegularExpression(QStringLiteral("Unknown QGC_GST_GPU_BIN value.*default glupload bin")));
-    }
-    const GstQgc::GpuBinPreference preference = GstQgc::parseGpuBinPreference(value);
-    QCOMPARE(int(preference.mode), expectedMode);
-    QCOMPARE(preference.explicitChoice, explicitChoice);
-    if (warns) {
-        verifyExpectedLogMessage();
-    }
-#endif
-}
-
-void GstHwBuffersTest::_testGpuBinSelection_data()
-{
-    QTest::addColumn<int>("preferred");
-    QTest::addColumn<bool>("explicitChoice");
-    QTest::addColumn<int>("backend");
-    QTest::addColumn<bool>("egl");
-    QTest::addColumn<int>("expected");
-
-    using GstQgc::GpuBinMode;
-    using GstQgc::RenderBackend;
-    const int glUpload = int(GpuBinMode::GlUpload);
-    const int directDmaBuf = int(GpuBinMode::DirectDmaBuf);
-    const int passthrough = int(GpuBinMode::Passthrough);
-    const int openGl = int(RenderBackend::OpenGL);
-    const int vulkan = int(RenderBackend::Vulkan);
-    QTest::newRow("glupload-opengl-egl") << glUpload << false << openGl << true << glUpload;
-    QTest::newRow("glupload-vulkan") << glUpload << false << vulkan << false << passthrough;
-    QTest::newRow("glupload-vulkan-explicit") << glUpload << true << vulkan << false << glUpload;
-    QTest::newRow("dmabuf-opengl-egl") << directDmaBuf << false << openGl << true << directDmaBuf;
-    QTest::newRow("dmabuf-opengl-not-egl") << directDmaBuf << false << openGl << false << passthrough;
-    QTest::newRow("dmabuf-opengl-not-egl-explicit") << directDmaBuf << true << openGl << false << directDmaBuf;
-    QTest::newRow("passthrough-vulkan") << passthrough << false << vulkan << false << passthrough;
-    const int direct3D12 = int(RenderBackend::Direct3D12);
-#if defined(QGC_HAS_GST_D3D12_GPU_PATH)
-    // Direct3D12 has one GPU variant, whatever was asked for.
-    const int d3d12Convert = int(GpuBinMode::D3D12Convert);
-    QTest::newRow("passthrough-d3d12") << passthrough << false << direct3D12 << false << d3d12Convert;
-    QTest::newRow("glupload-d3d12-explicit") << glUpload << true << direct3D12 << false << d3d12Convert;
-#else
-    QTest::newRow("passthrough-d3d12") << passthrough << false << direct3D12 << false << passthrough;
-#endif
-}
-
-void GstHwBuffersTest::_testGpuBinSelection()
-{
-    QFETCH(int, preferred);
-    QFETCH(bool, explicitChoice);
-    QFETCH(int, backend);
-    QFETCH(bool, egl);
-    QFETCH(int, expected);
-
-    const GstQgc::GpuBinPreference preference{.mode = static_cast<GstQgc::GpuBinMode>(preferred),
-                                              .explicitChoice = explicitChoice};
-    const GstQgc::RenderTarget target{.backend = static_cast<GstQgc::RenderBackend>(backend), .egl = egl};
-    QCOMPARE(int(GstQgc::selectGpuBin(preference, target)), expected);
-}
-
-void GstHwBuffersTest::_testCpuLayoutSizesPlanesByComponent()
-{
-    // AV12's third plane holds component 3 (full-height alpha); component 2 is the half-height V in plane 1.
-    // _testCpuCopyOddDimensions covers the formats whose planes and components line up.
-    GstVideoInfo info;
-    QVERIFY(gst_video_info_set_format(&info, GST_VIDEO_FORMAT_AV12, 64, 48));
-    const CpuVideoFramePool::PlaneLayout layout = CpuVideoFramePool::computeLayout(info);
-    QCOMPARE(layout.planeCount, 3);
-    QCOMPARE(layout.height[0], 48);
-    QCOMPARE(layout.height[1], 24);
-    QCOMPARE(layout.height[2], 48);
-}
-
-void GstHwBuffersTest::_testCpuCopyOddDimensions_data()
-{
-    QTest::addColumn<int>("gstFormat");
-    QTest::addColumn<int>("qtFormat");
-    QTest::addColumn<QList<int>>("planeRows");
-    QTest::addColumn<QList<int>>("planeRowBytes");
-
-    // 5x3: chroma rounds up to 3x2.
-    QTest::newRow("I420") << int(GST_VIDEO_FORMAT_I420) << int(QVideoFrameFormat::Format_YUV420P) << QList<int>{3, 2, 2}
-                          << QList<int>{5, 3, 3};
-    QTest::newRow("YV12") << int(GST_VIDEO_FORMAT_YV12) << int(QVideoFrameFormat::Format_YV12) << QList<int>{3, 2, 2}
-                          << QList<int>{5, 3, 3};
-    QTest::newRow("NV12") << int(GST_VIDEO_FORMAT_NV12) << int(QVideoFrameFormat::Format_NV12) << QList<int>{3, 2}
-                          << QList<int>{5, 6};
-    // Packed 4:2:2: the last macropixel's chroma ends past the last luma byte (YUY2 V at byte 11, UYVY V at 10).
-    QTest::newRow("YUY2") << int(GST_VIDEO_FORMAT_YUY2) << int(QVideoFrameFormat::Format_YUYV) << QList<int>{3}
-                          << QList<int>{12};
-    QTest::newRow("UYVY") << int(GST_VIDEO_FORMAT_UYVY) << int(QVideoFrameFormat::Format_UYVY) << QList<int>{3}
-                          << QList<int>{11};
-}
-
-void GstHwBuffersTest::_testCpuCopyOddDimensions()
-{
-    QFETCH(int, gstFormat);
-    QFETCH(int, qtFormat);
-    QFETCH(QList<int>, planeRows);
-    QFETCH(QList<int>, planeRowBytes);
-
-    GstVideoInfo info;
-    QVERIFY(gst_video_info_set_format(&info, static_cast<GstVideoFormat>(gstFormat), 5, 3));
-    GstBuffer* const buffer = gst_buffer_new_allocate(nullptr, GST_VIDEO_INFO_SIZE(&info), nullptr);
-    QVERIFY(buffer);
-    const auto bufferGuard = qScopeGuard([&] { gst_buffer_unref(buffer); });
-    GstMapInfo source;
-    QVERIFY(gst_buffer_map(buffer, &source, GST_MAP_READWRITE));
-    const auto sourceGuard = qScopeGuard([&] { gst_buffer_unmap(buffer, &source); });
-    for (gsize i = 0; i < source.size; ++i) {
-        source.data[i] = static_cast<guint8>((i * 7) + 1);
-    }
-
-    QVideoFrame frame = CpuVideoFramePool::copyFromBuffer(
-        buffer, info, QVideoFrameFormat(QSize(5, 3), static_cast<QVideoFrameFormat::PixelFormat>(qtFormat)));
-    QVERIFY(frame.isValid());
-    QVERIFY(frame.map(QVideoFrame::ReadOnly));
-    const auto frameGuard = qScopeGuard([&] { frame.unmap(); });
-    QCOMPARE(frame.planeCount(), planeRows.size());
-    for (int plane = 0; plane < frame.planeCount(); ++plane) {
-        const int stride = frame.bytesPerLine(plane);
-        QVERIFY(frame.mappedBytes(plane) >= ((planeRows[plane] - 1) * stride) + planeRowBytes[plane]);
-        const auto* const src = reinterpret_cast<const char*>(source.data + GST_VIDEO_INFO_PLANE_OFFSET(&info, plane));
-        const auto* const dst = reinterpret_cast<const char*>(frame.bits(plane));
-        for (int row = 0; row < planeRows[plane]; ++row) {
-            QCOMPARE(QByteArray(dst + (row * stride), planeRowBytes[plane]),
-                     QByteArray(src + (row * GST_VIDEO_INFO_PLANE_STRIDE(&info, plane)), planeRowBytes[plane]));
-        }
-    }
-}
-
-namespace {
 
 #if defined(QGC_HAS_ANY_GPU_PATH)
-// Concrete subclass for unit-testing GstHwVideoBuffer's protected/base behavior.
+namespace {
+
 class TestableHwVideoBuffer : public GstHwVideoBuffer
 {
 public:
     TestableHwVideoBuffer(GstSample* sample, const GstVideoInfo& info, QVideoFrameFormat fmt)
-        : GstHwVideoBuffer(QVideoFrame::RhiTextureHandle, sample, info, std::move(fmt))
+        : GstHwVideoBuffer(sample, info, std::move(fmt))
     {}
 
+    HwVideoBufferPath path() const override { return HwVideoBufferPath::GlMemory; }
+
     /// Always fails, like a GPU import the active QRhi rejects.
-    QVideoFrameTexturesUPtr mapTextures(QRhi&, QVideoFrameTexturesUPtr&) override { return {}; }
+    QVideoFrameTexturesUPtr importTextures(QRhi&, QVideoFrameTexturesUPtr&) override { return {}; }
 };
 
 /// Advertises @p advertised while its memory holds the format it was built with, as the DMABuf eglfs quirk does.
 class AdvertisingHwVideoBuffer final : public TestableHwVideoBuffer
 {
 public:
-    AdvertisingHwVideoBuffer(GstSample* sample, const GstVideoInfo& info, QVideoFrameFormat memoryFormat,
-                             QVideoFrameFormat advertised)
+    AdvertisingHwVideoBuffer(GstSample* sample, const GstVideoInfo& info, QVideoFrameFormat memoryFormat, QVideoFrameFormat advertised)
         : TestableHwVideoBuffer(sample, info, std::move(memoryFormat))
     {
         _format = std::move(advertised);
     }
 };
-
-#endif
-
-}  // namespace
-
-#if defined(QGC_HAS_ANY_GPU_PATH)
-namespace {
 
 /// Behaviour of one test path in _testHwPathRegistrySelection, plus what the factory did with it.
 struct TestPathState
@@ -446,8 +297,7 @@ struct TestPathState
 TestPathState s_testPathA;
 TestPathState s_testPathB;
 
-std::unique_ptr<GstHwVideoBuffer> constructTestBuffer(TestPathState& state, GstSample* sample, const GstVideoInfo& info,
-                                                      QVideoFrameFormat format)
+std::unique_ptr<GstHwVideoBuffer> constructTestBuffer(TestPathState& state, GstSample* sample, const GstVideoInfo& info, QVideoFrameFormat format)
 {
     ++state.constructed;
     return state.constructs ? std::make_unique<TestableHwVideoBuffer>(sample, info, std::move(format)) : nullptr;
@@ -455,21 +305,20 @@ std::unique_ptr<GstHwVideoBuffer> constructTestBuffer(TestPathState& state, GstS
 
 const HwPathDescriptor kTestSelectPathA = {
     .path = HwVideoBufferPath::GlMemory,
-    .matches = [](GstMemory*, const HwVideoBufferContext&) { return s_testPathA.matches; },
-    .admits = [] { return s_testPathA.admits; },
+    .matches = [](GstMemory*) { return s_testPathA.matches; },
+    .admits = [](GstMemory*, const HwVideoBufferContext&) { return s_testPathA.admits; },
     .construct = [](GstSample* sample, const GstVideoInfo& info, QVideoFrameFormat format,
                     const HwVideoBufferContext&) { return constructTestBuffer(s_testPathA, sample, info, format); },
 };
 
 const HwPathDescriptor kTestSelectPathB = {
-    .path = HwVideoBufferPath::Vulkan,
-    .matches = [](GstMemory*, const HwVideoBufferContext&) { return s_testPathB.matches; },
+    .path = HwVideoBufferPath::AHardwareBuffer,
+    .matches = [](GstMemory*) { return s_testPathB.matches; },
     .construct = [](GstSample* sample, const GstVideoInfo& info, QVideoFrameFormat format,
                     const HwVideoBufferContext&) { return constructTestBuffer(s_testPathB, sample, info, format); },
 };
 
 }  // namespace
-#endif
 
 void GstHwBuffersTest::_testHwPathRegistrySelection_data()
 {
@@ -480,22 +329,19 @@ void GstHwBuffersTest::_testHwPathRegistrySelection_data()
     QTest::addColumn<int>("expectedPath");
     QTest::addColumn<int>("expectedBConstructed");
 
-    // Path A (GL) is registered before path B (Vulkan); B always matches and imports.
+    // Path A (GL) is registered before path B (AHardwareBuffer); B always matches and imports.
     const int none = int(HwVideoBufferPath::None);
     const int gl = int(HwVideoBufferPath::GlMemory);
-    const int vulkan = int(HwVideoBufferPath::Vulkan);
+    const int ahb = int(HwVideoBufferPath::AHardwareBuffer);
     QTest::newRow("first-registered-match-wins") << true << true << true << none << gl << 0;
-    QTest::newRow("non-matching-path-skipped") << false << true << true << none << vulkan << 1;
+    QTest::newRow("non-matching-path-skipped") << false << true << true << none << ahb << 1;
     QTest::newRow("declining-path-sends-frame-to-cpu") << true << false << true << none << none << 0;
     QTest::newRow("failed-import-sends-frame-to-cpu") << true << true << false << none << none << 0;
-    QTest::newRow("validated-path-tried-first") << true << true << true << vulkan << vulkan << 1;
+    QTest::newRow("validated-path-tried-first") << true << true << true << ahb << ahb << 1;
 }
 
 void GstHwBuffersTest::_testHwPathRegistrySelection()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("GPU path registry not compiled in this build (no GPU path enabled)");
-#else
     QFETCH(bool, aMatches);
     QFETCH(bool, aAdmits);
     QFETCH(bool, aConstructs);
@@ -508,9 +354,8 @@ void GstHwBuffersTest::_testHwPathRegistrySelection()
     const GstHwPathRegistry::ScopedPathsForTest paths({&kTestSelectPathA, &kTestSelectPathB});
 
     GstVideoInfo info;
-    GstSample* sample = GstTest::makeVideoSample(GST_VIDEO_FORMAT_NV12, 16, 16, &info);
+    const GstTest::SamplePtr sample(GstTest::makeVideoSample(GST_VIDEO_FORMAT_NV12, 16, 16, &info));
     QVERIFY(sample);
-    const auto sampleGuard = qScopeGuard([sample] { gst_sample_unref(sample); });
 
     HwVideoBufferContext context;
     context.gpuEnabled = true;
@@ -520,12 +365,10 @@ void GstHwBuffersTest::_testHwPathRegistrySelection()
     HwVideoBufferPath path = HwVideoBufferPath::None;
 
     if (!aConstructs) {
-        expectLogMessage("Video.GStreamer.HwBuffers.Factory", QtWarningMsg,
-                         QRegularExpression(QStringLiteral("failed plane-handle validation")));
+        expectLogMessage("Video.GStreamer.HwBuffers.Factory", QtWarningMsg, QRegularExpression(QStringLiteral("failed plane-handle validation")));
     }
-    const auto buffer =
-        makeHwVideoBuffer(gst_sample_get_buffer(sample), gst_sample_get_caps(sample), info,
-                          QVideoFrameFormat(QSize(16, 16), QVideoFrameFormat::Format_NV12), context, path, &cache);
+    const auto buffer = makeHwVideoBuffer(
+        gst_sample_get_buffer(sample.get()), gst_sample_get_caps(sample.get()), info, QVideoFrameFormat(QSize(16, 16), QVideoFrameFormat::Format_NV12), context, path, &cache);
     if (!aConstructs) {
         verifyExpectedLogMessage();
     }
@@ -534,46 +377,25 @@ void GstHwBuffersTest::_testHwPathRegistrySelection()
     QCOMPARE(bool(buffer), expectedPath != int(HwVideoBufferPath::None));
     QCOMPARE(cache.validated, expectedPath != int(HwVideoBufferPath::None));
     QCOMPARE(s_testPathB.constructed, expectedBConstructed);
-#endif
-}
-
-void GstHwBuffersTest::_testHwBufferCropMatrixIdentityWithoutMeta()
-{
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("GstHwVideoBuffer not compiled in this build (no GPU path enabled)");
-#else
-    GstVideoInfo info;
-    GstSample* sample = GstTest::makeVideoSample(GST_VIDEO_FORMAT_NV12, 320, 240, &info);
-    QVERIFY(sample);
-    QVideoFrameFormat fmt(QSize(320, 240), QVideoFrameFormat::Format_NV12);
-    TestableHwVideoBuffer hw(sample, info, fmt);
-    // Default externalTextureMatrix from QHwVideoBuffer is identity; we don't override it
-    // for crop because Qt only consults externalTextureMatrix for Format_SamplerExternalOES.
-    QCOMPARE(hw.externalTextureMatrix(), QMatrix4x4());
-    gst_sample_unref(sample);
-#endif
 }
 
 void GstHwBuffersTest::_testHwVideoBufferCpuMapFallback()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("GstHwVideoBuffer not compiled in this build (no GPU path enabled)");
-#else
     GstVideoInfo info;
-    GstSample* sample = GstTest::makeVideoSample(GST_VIDEO_FORMAT_BGRA, 4, 2, &info);
+    GstTest::SamplePtr sample(GstTest::makeVideoSample(GST_VIDEO_FORMAT_BGRA, 4, 2, &info));
     QVERIFY(sample);
     QByteArray pixels(static_cast<qsizetype>(GST_VIDEO_INFO_SIZE(&info)), Qt::Uninitialized);
     for (qsizetype i = 0; i < pixels.size(); ++i) {
         pixels[i] = static_cast<char>(i);
     }
-    gst_buffer_fill(gst_sample_get_buffer(sample), 0, pixels.constData(), static_cast<gsize>(pixels.size()));
+    gst_buffer_fill(gst_sample_get_buffer(sample.get()), 0, pixels.constData(), static_cast<gsize>(pixels.size()));
 
-    auto hw = std::make_unique<TestableHwVideoBuffer>(
-        sample, info, QVideoFrameFormat(QSize(4, 2), QVideoFrameFormat::Format_BGRA8888));
-    gst_sample_unref(sample);
-    // A bundle from an earlier successful import takes its own sample ref; the CPU view must survive that.
+    auto hw = std::make_unique<TestableHwVideoBuffer>(sample.get(), info, QVideoFrameFormat(QSize(4, 2), QVideoFrameFormat::Format_BGRA8888));
+    sample.reset();
+    // The textures of an earlier successful import take their own sample ref; the CPU view must survive that.
     gst_sample_unref(hw->refSample());
-    QVideoFrame frame(std::move(hw));
+    const QVideoFrameFormat format = hw->surfaceFormat();
+    QVideoFrame frame = QVideoFramePrivate::createFrame(std::move(hw), format);
 
     // Qt's createTextures() falls back to uploading map() when mapTextures() fails.
     const std::unique_ptr<QRhi> rhi = GstTest::makeNullRhi();
@@ -589,7 +411,6 @@ void GstHwBuffersTest::_testHwVideoBufferCpuMapFallback()
     QCOMPARE(frame.planeCount(), 1);
     QCOMPARE(frame.bytesPerLine(0), GST_VIDEO_INFO_PLANE_STRIDE(&info, 0));
     QCOMPARE(QByteArray(reinterpret_cast<const char*>(frame.bits(0)), frame.mappedBytes(0)), pixels);
-#endif
 }
 
 void GstHwBuffersTest::_testHwVideoBufferCpuMapRefusesForeignLayout_data()
@@ -599,35 +420,54 @@ void GstHwBuffersTest::_testHwVideoBufferCpuMapRefusesForeignLayout_data()
     QTest::addColumn<bool>("expectMapped");
 
     // The sample is always YUY2: a 4x2 frame holds 8-byte rows, which Qt would read as 16-byte RGBA rows.
-    QTest::newRow("advertises-its-memory")
-        << int(QVideoFrameFormat::Format_YUYV) << int(QVideoFrameFormat::Format_YUYV) << true;
-    QTest::newRow("eglfs-yuyv-as-rgba") << int(QVideoFrameFormat::Format_YUYV)
-                                        << int(QVideoFrameFormat::Format_RGBA8888) << false;
-    QTest::newRow("external-oes") << int(QVideoFrameFormat::Format_SamplerExternalOES)
-                                  << int(QVideoFrameFormat::Format_SamplerExternalOES) << false;
+    QTest::newRow("advertises-its-memory") << int(QVideoFrameFormat::Format_YUYV) << int(QVideoFrameFormat::Format_YUYV) << true;
+    QTest::newRow("eglfs-yuyv-as-rgba") << int(QVideoFrameFormat::Format_YUYV) << int(QVideoFrameFormat::Format_RGBA8888) << false;
+    QTest::newRow("external-oes") << int(QVideoFrameFormat::Format_SamplerExternalOES) << int(QVideoFrameFormat::Format_SamplerExternalOES) << false;
 }
 
 void GstHwBuffersTest::_testHwVideoBufferCpuMapRefusesForeignLayout()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("GstHwVideoBuffer not compiled in this build (no GPU path enabled)");
-#else
     QFETCH(int, memoryFormat);
     QFETCH(int, advertisedFormat);
     QFETCH(bool, expectMapped);
 
     GstVideoInfo info;
-    GstSample* sample = GstTest::makeVideoSample(GST_VIDEO_FORMAT_YUY2, 4, 2, &info);
+    const GstTest::SamplePtr sample(GstTest::makeVideoSample(GST_VIDEO_FORMAT_YUY2, 4, 2, &info));
     QVERIFY(sample);
-    const auto sampleGuard = qScopeGuard([sample] { gst_sample_unref(sample); });
 
-    AdvertisingHwVideoBuffer hw(sample, info,
-                                QVideoFrameFormat(QSize(4, 2), QVideoFrameFormat::PixelFormat(memoryFormat)),
+    AdvertisingHwVideoBuffer hw(sample.get(), info, QVideoFrameFormat(QSize(4, 2), QVideoFrameFormat::PixelFormat(memoryFormat)),
                                 QVideoFrameFormat(QSize(4, 2), QVideoFrameFormat::PixelFormat(advertisedFormat)));
     const QAbstractVideoBuffer::MapData mapped = hw.map(QVideoFrame::ReadOnly);
     QCOMPARE(mapped.planeCount > 0, expectMapped);
     hw.unmap();
-#endif
+}
+
+void GstHwBuffersTest::_testWithPixelFormatKeepsOtherProperties()
+{
+    // Every property QVideoFrameFormat has a setter for (Qt 6.12), each away from its default.
+    QVideoFrameFormat format(QSize(64, 48), QVideoFrameFormat::Format_YUYV);
+    format.setViewport(QRect(2, 4, 60, 40));
+    format.setScanLineDirection(QVideoFrameFormat::BottomToTop);
+    format.setStreamFrameRate(25.0);
+    format.setColorSpace(QVideoFrameFormat::ColorSpace_BT2020);
+    format.setColorTransfer(QVideoFrameFormat::ColorTransfer_ST2084);
+    format.setColorRange(QVideoFrameFormat::ColorRange_Full);
+    format.setMirrored(true);
+    format.setRotation(QtVideo::Rotation::Clockwise90);
+    format.setMaxLuminance(1000.0f);
+
+    const QVideoFrameFormat rgba = GstHw::withPixelFormat(format, QVideoFrameFormat::Format_RGBA8888);
+    QCOMPARE(rgba.pixelFormat(), QVideoFrameFormat::Format_RGBA8888);
+    QCOMPARE(rgba.frameSize(), format.frameSize());
+    QCOMPARE(rgba.viewport(), format.viewport());
+    QCOMPARE(rgba.scanLineDirection(), format.scanLineDirection());
+    QCOMPARE(rgba.streamFrameRate(), format.streamFrameRate());
+    QCOMPARE(rgba.colorSpace(), format.colorSpace());
+    QCOMPARE(rgba.colorTransfer(), format.colorTransfer());
+    QCOMPARE(rgba.colorRange(), format.colorRange());
+    QCOMPARE(rgba.isMirrored(), format.isMirrored());
+    QCOMPARE(rgba.rotation(), format.rotation());
+    QCOMPARE(rgba.maxLuminance(), format.maxLuminance());
 }
 
 void GstHwBuffersTest::_testTexturePadsPicture_data()
@@ -651,43 +491,18 @@ void GstHwBuffersTest::_testTexturePadsPicture_data()
 
 void GstHwBuffersTest::_testTexturePadsPicture()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("GstHwVideoBuffer not compiled in this build (no GPU path enabled)");
-#else
     QFETCH(QSize, textureSize);
     QFETCH(QSize, picture);
     QFETCH(bool, evenSizes);
     QFETCH(bool, pads);
 
     QCOMPARE(GstHw::texturePadsPicture(textureSize, picture, evenSizes), pads);
+}
 #endif
-}
-
-void GstHwBuffersTest::_testHwBufferCropMatrixFromVideoCropMeta()
-{
-    // GstVideoCropMeta reaches the frame as QVideoFrameFormat::viewport() (applyCropMeta), not through
-    // externalTextureMatrix.
-    GstVideoInfo info;
-    GstSample* sample = GstTest::makeVideoSample(GST_VIDEO_FORMAT_NV12, 400, 200, &info);
-    QVERIFY(sample);
-    GstBuffer* buf = gst_sample_get_buffer(sample);
-    GstVideoCropMeta* crop = gst_buffer_add_video_crop_meta(buf);
-    crop->x = 100;
-    crop->y = 50;
-    crop->width = 200;
-    crop->height = 100;
-
-    QVideoFrameFormat in(QSize(400, 200), QVideoFrameFormat::Format_NV12);
-    QVideoFrameFormat out = applyCropMeta(in, buf);
-    QCOMPARE(out.viewport(), QRect(100, 50, 200, 100));
-    QCOMPARE(out.frameSize(), QSize(400, 200));  // unchanged
-
-    gst_sample_unref(sample);
-}
 
 void GstHwBuffersTest::_testTelemetryMapDurationEwma()
 {
-    const HwVideoBufferPath path = HwVideoBufferPath::Vulkan;
+    const HwVideoBufferPath path = HwVideoBufferPath::AHardwareBuffer;
 
     GstHwPathTelemetry::recordMapDuration(path, 80000);
     const quint64 seeded = GstHwPathTelemetry::peekMapDurationUsEwma(path);
@@ -701,66 +516,32 @@ void GstHwBuffersTest::_testTelemetryMapDurationEwma()
     QCOMPARE(GstHwPathTelemetry::peekMapDurationUsEwma(path), expected);
 }
 
-void GstHwBuffersTest::_testTelemetryFallbackReasonMatrix()
+void GstHwBuffersTest::_testTelemetryCountsPerPathAndKind()
 {
+    using GstHwPathTelemetry::Counter;
     using GstHwPathTelemetry::HwFallbackReason;
 
     const GstHwPathTelemetry::Snapshot before = GstHwPathTelemetry::snapshot();
     GstHwPathTelemetry::recordFallbackReason(HwVideoBufferPath::D3D11, HwFallbackReason::EglBadMatch);
     GstHwPathTelemetry::recordFallbackReason(HwVideoBufferPath::D3D11, HwFallbackReason::EglBadMatch);
+    GstHwPathTelemetry::record(HwVideoBufferPath::IOSurface, Counter::CpuWaits);
+    GstHwPathTelemetry::record(HwVideoBufferPath::IOSurface, Counter::CpuWaits);
+    GstHwPathTelemetry::record(HwVideoBufferPath::IOSurface, Counter::GpuWaits);
     const GstHwPathTelemetry::Snapshot after = GstHwPathTelemetry::snapshot();
 
-    const auto delta = [&](HwVideoBufferPath path, HwFallbackReason reason) {
-        return after.count(path, reason) - before.count(path, reason);
-    };
+    const auto delta = [&](HwVideoBufferPath path, auto kind) { return after.count(path, kind) - before.count(path, kind); };
     QCOMPARE(delta(HwVideoBufferPath::D3D11, HwFallbackReason::EglBadMatch), quint64(2));
     QCOMPARE(delta(HwVideoBufferPath::D3D11, HwFallbackReason::MapFailed), quint64(0));
     QCOMPARE(delta(HwVideoBufferPath::D3D12, HwFallbackReason::EglBadMatch), quint64(0));
-    QCOMPARE(GstHwPathTelemetry::peekFallbackReason(HwVideoBufferPath::D3D11, HwFallbackReason::EglBadMatch),
-             after.count(HwVideoBufferPath::D3D11, HwFallbackReason::EglBadMatch));
+    QCOMPARE(delta(HwVideoBufferPath::IOSurface, Counter::CpuWaits), quint64(2));
+    QCOMPARE(delta(HwVideoBufferPath::IOSurface, Counter::GpuWaits), quint64(1));
 }
 
-void GstHwBuffersTest::_testTelemetrySyncWaitSplit()
-{
-    const HwVideoBufferPath path = HwVideoBufferPath::IOSurface;
-
-    using GstHwPathTelemetry::Counter;
-    const GstHwPathTelemetry::Snapshot before = GstHwPathTelemetry::snapshot();
-    GstHwPathTelemetry::record(path, Counter::CpuWaits);
-    GstHwPathTelemetry::record(path, Counter::CpuWaits);
-    GstHwPathTelemetry::record(path, Counter::GpuWaits);
-    GstHwPathTelemetry::record(path, Counter::ImageCacheHits);
-    GstHwPathTelemetry::record(path, Counter::ImageCacheHits);
-    GstHwPathTelemetry::record(path, Counter::ImageCacheMisses);
-    const GstHwPathTelemetry::Snapshot after = GstHwPathTelemetry::snapshot();
-
-    const auto delta = [&](Counter counter) { return after.count(path, counter) - before.count(path, counter); };
-    QCOMPARE(delta(Counter::CpuWaits), quint64(2));
-    QCOMPARE(delta(Counter::GpuWaits), quint64(1));
-    QCOMPARE(delta(Counter::ImageCacheHits), quint64(2));
-    QCOMPARE(delta(Counter::ImageCacheMisses), quint64(1));
-}
-
+#if defined(QGC_HAS_ANY_GPU_PATH)
 void GstHwBuffersTest::_testTelemetryMapFailuresReportedInExtraStats()
 {
-#if !defined(QGC_HAS_ANY_GPU_PATH)
-    QSKIP("No GPU path compiled in this build");
-#else
-#if defined(QGC_HAS_GST_DMABUF_GPU_PATH)
-    constexpr HwVideoBufferPath path = HwVideoBufferPath::DmaBuf;
-#elif defined(QGC_HAS_GST_GLMEMORY_GPU_PATH)
-    constexpr HwVideoBufferPath path = HwVideoBufferPath::GlMemory;
-#elif defined(QGC_HAS_GST_D3D11_GPU_PATH)
-    constexpr HwVideoBufferPath path = HwVideoBufferPath::D3D11;
-#elif defined(QGC_HAS_GST_D3D12_GPU_PATH)
-    constexpr HwVideoBufferPath path = HwVideoBufferPath::D3D12;
-#elif defined(QGC_HAS_GST_IOSURFACE_GPU_PATH)
-    constexpr HwVideoBufferPath path = HwVideoBufferPath::IOSurface;
-#elif defined(QGC_HAS_GST_AHARDWAREBUFFER_GPU_PATH)
-    constexpr HwVideoBufferPath path = HwVideoBufferPath::AHardwareBuffer;
-#else
-    constexpr HwVideoBufferPath path = HwVideoBufferPath::Vulkan;
-#endif
+    // Any compiled path: those are the ones HwBuffers::extraPathStatsSince() reports.
+    const HwVideoBufferPath path = GstHwPathRegistry::paths().front()->path;
 
     const GstHwPathTelemetry::Snapshot receiverBaseline = GstHwPathTelemetry::snapshot();
     GstHwPathTelemetry::record(path, GstHwPathTelemetry::Counter::MapFailures);
@@ -774,34 +555,30 @@ void GstHwBuffersTest::_testTelemetryMapFailuresReportedInExtraStats()
     }
     const QString sinceLater = HwBuffers::extraPathStatsSince(laterBaseline);
     QVERIFY2(!sinceLater.contains(QStringLiteral("-failures:")), qPrintable(sinceLater));
-#endif
 }
 
-void GstHwBuffersTest::_testTelemetryDmaBufExtraStats()
+void GstHwBuffersTest::_testHwBufferFactoryDispatchSystemMemory()
 {
-#if !defined(QGC_HAS_GST_DMABUF_GPU_PATH)
-    QSKIP("DMABuf GPU path not compiled in this build");
-#else
-    const GstHwPathTelemetry::Snapshot before = GstHwPathTelemetry::snapshot();
-    GstHwPathTelemetry::record(HwVideoBufferPath::DmaBuf, GstHwPathTelemetry::Counter::ProducerFenceTimeouts);
-    GstHwPathTelemetry::record(HwVideoBufferPath::DmaBuf, GstHwPathTelemetry::Counter::CpuWaits);
-    GstHwPathTelemetry::record(HwVideoBufferPath::DmaBuf, GstHwPathTelemetry::Counter::GpuWaits);
-    GstHwPathTelemetry::record(HwVideoBufferPath::DmaBuf, GstHwPathTelemetry::Counter::ImageCacheHits);
-    GstHwPathTelemetry::record(HwVideoBufferPath::DmaBuf, GstHwPathTelemetry::Counter::ImageCacheHits);
-    GstHwPathTelemetry::record(HwVideoBufferPath::DmaBuf, GstHwPathTelemetry::Counter::ImageCacheMisses);
+    // A frame in system memory, as a software decoder sends it: no GPU path should match.
+    GstVideoInfo info;
+    const GstTest::SamplePtr sample(GstTest::makeVideoSample(GST_VIDEO_FORMAT_BGRA, 64, 64, &info));
+    QVERIFY(sample);
+    GstCaps* caps = gst_sample_get_caps(sample.get());
 
-    const QString first = HwBuffers::extraPathStatsSince(before);
-    QVERIFY2(first.contains(QStringLiteral("DMABuf-fence-timeouts:1")), qPrintable(first));
-    QVERIFY2(first.contains(QStringLiteral("DMABuf-wait[gpu/cpu]:1/1")), qPrintable(first));
-    QVERIFY2(first.contains(QStringLiteral("DMABuf-image-cache[hit/miss]:2/1")), qPrintable(first));
+    QVideoFrameFormat fmt(QSize(64, 64), QVideoFrameFormat::Format_BGRA8888);
+    HwVideoBufferPath path = HwVideoBufferPath::None;
 
-    const QString second = HwBuffers::extraPathStatsSince(GstHwPathTelemetry::snapshot());
-    QVERIFY2(!second.contains(QStringLiteral("fence-timeouts")), qPrintable(second));
-    QVERIFY2(!second.contains(QStringLiteral("wait[gpu/cpu]")), qPrintable(second));
-    QVERIFY2(!second.contains(QStringLiteral("image-cache")), qPrintable(second));
-#endif
+    HwVideoBufferContext ctxGpu;
+    ctxGpu.gpuEnabled = true;
+    auto buf = makeHwVideoBuffer(gst_sample_get_buffer(sample.get()), caps, info, fmt, ctxGpu, path);
+    QVERIFY(!buf);
+    QCOMPARE(path, HwVideoBufferPath::None);
+
+    HwVideoBufferContext ctxCpu;
+    ctxCpu.gpuEnabled = false;
+    auto buf2 = makeHwVideoBuffer(gst_sample_get_buffer(sample.get()), caps, info, fmt, ctxCpu, path);
+    QVERIFY(!buf2);
 }
-
 #endif
 
-UT_REGISTER_TEST(GstHwBuffersTest, TestLabel::Unit)
+UT_REGISTER_TEST(GstHwBuffersTest)

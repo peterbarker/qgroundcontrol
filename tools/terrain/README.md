@@ -5,14 +5,15 @@
 ([#15090](https://github.com/mavlink/qgroundcontrol/issues/15090)). The entry point is
 [`../terrain_tiles.py`](../terrain_tiles.py).
 
-The tiles serve two consumers, and the format decisions below are driven by the second:
+The tiles serve three consumers, and the third drives the format:
 
 - **GeoMap display:** the 3D terrain surface, through `TerrariumTileFetcher`.
-- **Vehicle terrain (planned):** `TerrainProtocolHandler` answers ArduPilot's `TERRAIN_REQUEST`
-  with `TERRAIN_DATA` sampled from these tiles, replacing the Auterion source
-  ([#15252](https://github.com/mavlink/qgroundcontrol/issues/15252)). The vehicle also caches
-  that data on its SD card, so this is the only way these tiles reach a vehicle. QGC never writes
-  ArduPilot `.DAT` files.
+- **Mission planning:** terrain heights at coordinates and along paths, through `TerrainElevation`
+  (`src/Terrain`), which reads the z13 tiles.
+- **Vehicle terrain:** `TerrainProtocolHandler` answers ArduPilot's `TERRAIN_REQUEST` with
+  `TERRAIN_DATA` sampled from these tiles
+  ([#15252](https://github.com/mavlink/qgroundcontrol/issues/15252)). The vehicle caches that data
+  on its SD card, and this is the only way these tiles reach a vehicle.
 
 ## Output Format
 
@@ -21,374 +22,177 @@ The tiles serve two consumers, and the format decisions below are driven by the 
 | Projection | Web Mercator (EPSG:3857) slippy tiles, `y` increasing southward |
 | Zooms | z0–z13; a z13 pixel is 19 m at the equator, 13.5 m at 45° |
 | Tile | 256×256 RGB PNG, terrarium encoding: `height = R*256 + G + B/256 - 32768` m |
-| Pixel convention | Pixel `(px, py)` covers `[px, px+1) / 256` of its tile; its value is the height at the pixel center, matching `TerrariumTileFetcher` |
-| Height step | 0.25 m: heights are rounded to the nearest quarter meter |
-| Heights | Copernicus DSM (surface incl. canopy, buildings, snow and ice) in meters above the EGM2008 geoid |
-| Ocean | Exactly 0 m; all-ocean tiles share one byte-identical 564-byte PNG |
-| Metadata | `tilejson.json` (TileJSON 3.0.0 with the data `version` and an update `notice`, plus `encoding`, `height_step_m`, `vertical_datum`, `surface`) and `ATTRIBUTION.txt`, next to `terrarium/` |
+| Pixel convention | Pixel `(px, py)` covers `[px, px+1) / 256` of its tile; its value is the height at the pixel center |
+| Height step | Rounded to the nearest 0.25 m |
+| Heights | Copernicus DSM (surface incl. canopy, buildings, snow and ice), meters above the EGM2008 geoid |
+| Ocean | Exactly 0 m; all-ocean tiles share one byte-identical 757-byte PNG |
+| Metadata | Next to `terrarium/`: `ATTRIBUTION.txt` and `tilejson.json` (TileJSON 3.0.0 with the data `version` and an update `notice`, plus `encoding`, `height_step_m`, `sea_level_m`, `vertical_datum`, `surface`) |
 
-The tiles decode with today's terrarium client, but switching QGC to them takes more than a new
-URL; see [Required QGC Client Changes](#required-qgc-client-changes).
+## Running
 
-## Required QGC Client Changes
+You need `uv`, the `terrain` dependency group, and, for uploads, the AWS CLI with write access to
+the bucket and permission to create CloudFront invalidations. `rasterio` ships wheels only for
+macOS 15+, glibc 2.28+ and Windows; elsewhere it builds from source against GDAL. `check`, `stats`
+and `diff` do not use it. Run any command with `--help` for its options.
 
-None of these exist yet: QGC still reads Tilezen (`TerrariumElevationProvider::kProviderURL` in
-`src/QtLocationPlugin/Providers/ElevationMapProvider.h`). They must ship together with the URL
-switch, otherwise fixes published here never reach users.
+```bash
+TT="uv run --project tools --group terrain python tools/terrain_tiles.py"
 
-1. **URL and zoom.** Point the provider at
-   `https://terrain.assets.qgroundcontrol.com/terrarium/{z}/{x}/{y}.png` and lower
-   `TerrariumTileFetcher::kMaxTileZoom` from 15 to 13. The fetcher already derives deeper
-   zooms from their z13 ancestor.
-2. **A cache identity of its own.** QGC's tile cache keys tiles by provider type and x/y/z
-   (`UrlFactory::getTileHash`), ignores HTTP cache headers, and never expires a tile; only the
-   cache size limit evicts them. Reusing the `Terrarium` provider key would mix users' cached
-   Tilezen tiles with these. Give the new source its own provider key, or clear the old one's
-   tiles on upgrade.
-3. **Follow the data version, and tell the user.** Tiles are updated in place when a generator
-   bug is fixed (see [Publishing and Updates](#publishing-and-updates)), and the tile cache
-   would otherwise keep the old ones indefinitely.
-   - Fetch `tilejson.json` at startup and again periodically while running (it is cached for
-     five minutes), so long sessions see an update too.
-   - If its `version` differs from the version last stored in settings, delete this provider's
-     cached tiles, then store the new version. Store it only after the cache is cleared. On the
-     first run (no stored version) just store it.
-   - Never discard tiles silently: show the `notice` text (`{"severity", "text"}`). An `info`
-     notice can be a non-blocking message; a `critical` one must stay until the user
-     acknowledges it, because data that already left the cache (saved plans with terrain
-     altitudes, missions on a vehicle, vehicle SD card terrain) is not fixed by re-downloading.
-     If a newer version arrives without a notice, still say that terrain data was updated.
-   - If the fetch fails, keep the cache and the stored version. Users flying offline keep the
-     old tiles until QGC next starts online.
-4. **403 is a failure, not ocean.** Every key exists in a full upload, and missing keys return
-   403 (not 404) because CloudFront cannot list the bucket. A 403 must not be cached or decoded
-   as sea level.
-5. **Attribution.** Show the Copernicus notice (`tilejson.json` `attribution`, or
-   `ATTRIBUTION.txt`) wherever this terrain is surfaced, replacing the Tilezen attribution.
-6. **Vertical datum.** Heights are above EGM2008 (`vertical_datum` in `tilejson.json`). Anything
-   that compares them with vehicle or GPS altitudes must use the same datum.
-7. **Vehicle terrain (planned, [#15252](https://github.com/mavlink/qgroundcontrol/issues/15252)).**
-   If `TerrainProtocolHandler` answers `TERRAIN_REQUEST` from these tiles:
-   - Round heights to the nearest meter when converting to `int16`; truncating reports ground
-     up to 1 m low, the unsafe direction.
-   - Unit-test what is sent the way the vehicle samples it, as terraingen's `slice_graph.py`
-     does for its files: grid point positions against `AP_Terrain`'s single flat-earth offset
-     (QGC chains geodesic steps today), and rounded heights on a synthetic linear ramp. The
-     generator's validation checks the tiles, not the points QGC samples from them. Details in
-     [#15252](https://github.com/mavlink/qgroundcontrol/issues/15252#issuecomment-6255256391).
-   - The vehicle caches `TERRAIN_DATA` on its SD card, stamping each block with the firmware's
-     `TERRAIN_VERSION_MINOR_MIN`. Updated tiles never reach those caches: only ArduPilot raising
-     that minimum, or users clearing `/APM/TERRAIN`, replaces them. A bug that affects vehicle
-     terrain needs coordinating with ArduPilot.
-   - Keep QGC out of writing `.DAT` files. Doing so would mean tracking ArduPilot's block
-     format and its `version_minor` stamp.
+# Build and verify a sample
+$TT generate --out build/terrain --area all
+$TT validate --out build/terrain
 
-## Design Decisions
+# Full build
+$TT generate --out build/terrain --all --retries 2
+$TT overviews --out build/terrain
+$TT check --out build/terrain                              # Every tile; required for production
+$TT validate --out build/terrain --sample-jobs 200 --workers 16
+$TT validate --out build/terrain --tile 13/6033/3419       # Is a check finding in the source?
+$TT stats --out build/terrain
+$TT diff --out build/terrain --against build/terrain-previous --list changed.txt
 
-Each decision with the evidence for it. Changing one changes the tile format, which older QGC
-builds would misread, so it cannot be published in place: it needs a new path (e.g.
-`terrarium2/`) and a QGC release.
+# Publish (dry run first; then drop --dryrun)
+$TT upload --out build/terrain --prefix validation --data-version 0.1.0 --profile qgc-terrain --dryrun
+$TT upload --out build/terrain --production --data-version X.Y.Z \
+    --notice "What was wrong and what to do" --profile qgc-terrain --dryrun
 
-### Source: Copernicus only, no lidar overlay
+# Verify what was published
+$TT verify-upload --out build/terrain --production --profile qgc-terrain
+$TT fetch --out build/published --sample-jobs 200
+$TT validate --out build/published --workers 8
+```
 
-Copernicus GLO-30 everywhere, with GLO-90 for the 25 cells GLO-30 omits. Tilezen's
-higher-resolution lidar (US, parts of the EU, NZ) is not overlaid: the same single dataset then
-feeds both the map and the vehicle, there are no mixed-source seams, and Tilezen is frozen around
-2017.
-
-### Max zoom: z13
-
-The source is ~30 m everywhere. z12 pixels (38 m at the equator, 33 m at 30°) undersample it
-below ~37° latitude, which also matters for vehicles using `TERRAIN_SPACING = 30`. z13 (19 m at
-the equator) holds the full source resolution at every latitude.
-
-### Height step: 0.25 m
-
-ArduPilot stores and transmits terrain as whole meters (`int16`) on a `TERRAIN_SPACING` grid
-(default 100 m, 30 m with SRTM1 data). Planned `TERRAIN_DATA` samples these tiles bilinearly
-and rounds to whole meters, so the stored step and that rounding stack. Simulating that path on
-~2.6M land points of the sample areas:
-
-| Stored step | `TERRAIN_DATA` values changed by 1 m | Worst error vs exact | Mean bias | Mean land z12 tile |
-| ----------- | ------------------------------------ | -------------------- | --------- | ------------------ |
-| 1/256 m (full precision) | 0% | 0.50 m | 0 | 113 KB |
-| 1/16 m | 1% | 0.53 m | 0 | 75 KB |
-| **0.25 m** | **4%** | **0.63 m** | **0** | **53 KB** |
-| 0.5 m | 8% | 0.75 m | 0 | 42 KB |
-| 1 m | 14% | 0.98 m | 0 | 31 KB |
-
-"Changed" means the whole-meter value differs from rounding the unrounded height. Rounding is to
-the nearest step, so no option biases terrain low, the unsafe direction. 0.25 m adds at most
-12.5 cm, small against Copernicus's own accuracy (< 4 m absolute, < 2 m relative on gentle
-slopes, 90% of points) and the 2–3 m bias between Copernicus and ArduPilot's data. It removes
-noise digits that make up about half of a full-precision tile. 1 m was rejected because the
-double rounding reaches ~1 m. A 0.25 m step is also too small to show as banding in GeoMap's
-lighting.
-
-### Vertical datum: EGM2008, unconverted
-
-Copernicus heights are above the EGM2008 geoid; ArduPilot's SRTM/AW3D30 data uses EGM96.
-Measured differences: median 0.2 m globally, 95% within 1.1 m, 99% within 2.5 m, at most ~9.5 m
-(Antarctica); 0.1–2.3 m at the sample areas. ArduPilot's arming correction (`TERRAIN_OFS_MAX`)
-absorbs a constant local offset, GPS receivers use various geoid models anyway, and QGC already
-sends EGM2008 heights through the Auterion source. Recorded in `tilejson.json`.
-
-### Surface model
-
-Copernicus is a DSM, as is ArduPilot's AW3D30 and today's Auterion source. Trees, buildings and
-snow are part of the surface.
-
-## Source Data
-
-[Copernicus DEM](https://registry.opendata.aws/copernicus-dem/) on AWS Open Data, read directly
-over HTTPS as Cloud Optimized GeoTIFFs:
-
-- **GLO-30** (`copernicus-dem-30m`, eu-central-1): 26,450 1°×1° cells.
-- **GLO-90** (`copernicus-dem-90m`) fills the 25 cells GLO-30 omits (Armenia, Azerbaijan and
-  their borders). Without it those mountains would be written as sea level.
-- Cells absent from both `tileList.txt` files are ocean. Inside a cell, ocean is stored as 0 m,
-  not nodata.
-
-Each cell's pixel centers sit on whole multiples of its resolution (GeoTIFF
-`AREA_OR_POINT=Point`; GDAL reports the half-pixel area overhang). A pixel centered on a whole
-degree is the top row (or first column) of the cell south (or east) of it. Latitude spacing is
-1″ (30.9 m) everywhere in GLO-30; longitude spacing widens with latitude so ground spacing stays
-near 30 m:
-
-| Latitude | 0–50° | 50–60° | 60–70° | 70–80° | 80–85° | 85–90° |
-| -------- | ----- | ------ | ------ | ------ | ------ | ------ |
-| Longitude spacing | 1″ | 1.5″ | 2″ | 3″ | 5″ | 10″ |
-
-GLO-90 cells are 3″×3″. Where a GLO-90 cell lies north of a GLO-30 cell, their pixel areas leave
-a one-row gap; the reverse overlaps.
-
-## Pipeline
-
-The unit of work is one **z9 job tile** (16×16 z13 tiles, 4096×4096 px); 262,144 jobs cover the
-globe and run in a process pool. Per job ([`generate.py`](generate.py)):
-
-1. **Select cells** intersecting the job plus a small buffer ([`copernicus.py`](copernicus.py)).
-   Longitudes wrap at the antimeridian: a job ending at 180°E also reads the cell at 180°W,
-   placed 360° east, so its last pixels interpolate across the line instead of becoming sea
-   level. No cells: write the shared sea PNG for all 341 tiles and stop.
-2. **Group** the cells by source lattice (a longitude band, or GLO-90) and merge each group into
-   a grid on its own lattice, padded past the job edge by the 100-pixel void-fill radius and
-   four of its pixels. A grid's extent depends only on its resolution, so every job around a
-   cell sees the same data.
-   - Cells sharing a resolution are merged by exact pixel copy (same lattice), which keeps
-     bilinear interpolation continuous across 1° cell edges instead of clamping at each file's
-     edge.
-   - Each cell is pasted from a whole-pixel window read; a cell off its group's lattice fails the
-     job. `rasterio.merge` computed windows a hair off whole pixels, so GDAL resampled every read
-     (about 45 s of a real Alps job, now about 0.2 s).
-   - Different lattices are never merged directly: rasterio rounds coarser source windows to
-     whole pixels, shifting that data by up to a pixel (~23 m at 60°N).
-   - A group's missing nodes (the neighboring band or GLO-90 cell) are resampled from the other
-     groups with plain bilinear, so the cell blends with its neighbors only within a pixel of
-     their shared edge.
-3. **Fill voids.** Any node of a group inside one of its own cells (by whole 1° cells, not file
-   extents) that still has no height is a void: source nodata. Voids within 100 source pixels
-   (~3 km) of data are interpolated. A larger void **fails the job** rather than being written
-   as sea level. Ocean (no cell) is never filled.
-4. **Warp** each group to the 4096×4096 Web Mercator grid with exact z13 pixel bounds, bilinear,
-   and take every pixel from the group whose cell contains it. Each pixel is therefore
-   interpolated once, from native data, whatever its neighbors read: resampling all cells onto
-   one lattice would interpolate a cell twice in a job that also reads a finer neighbor, and
-   not in the job next to it.
-5. **Cut** z13 tiles from the grid, then build z12..z9 by 2×2 averaging the float heights (never
-   the encoded RGB, whose encoding is not linear). Heights are rounded to the 0.25 m step only
-   when each tile is encoded.
-6. **Mark** the job done in `<out>/_done/` with its status (`ocean` or the cell count), so
-   reruns resume.
-
-`overviews` then builds z8..z0 from the z9 tiles by decoding, averaging and re-encoding; missing
-children count as sea level. Each zoom's tiles are built in a process pool (`--workers`, default
-every CPU) before the next coarser zoom starts.
+- Run a full build on EC2 (see [Size and Cost Estimates](#size-and-cost-estimates)). Run it in
+  us-west-2, next to the bucket; it does not need to be next to the source buckets in
+  eu-central-1. From a home connection a job can take 10–100 s.
+- Nothing is written to a log file, so pipe long runs through `tee`.
+- Generation resumes: a rerun skips jobs with a done marker in `<out>/_done/` and retries failed
+  ones, whose tracebacks are in `<out>/_failed/`. A source read that stalls fails its job.
+- `--retries N` reruns failed jobs, and those a crashed worker left unrun, up to N more times.
+- Use `--force` to regenerate, and always after changing `terrarium.PNG_COMPRESS_LEVEL`: `check`
+  rejects all-sea tiles that are not byte-identical to the current shared one.
+- `validate` caches tile lists in `<out>/_source/` and ArduPilot cells (~10 MB each) in
+  `<out>/_reference/ardupilot/`.
 
 ## Publishing and Updates
 
-There is one production tile tree, at the root of the private `qgc-terrain-assets` bucket
-(us-west-2, served only through the CloudFront distribution `E2AZ33YAOTUR6`, no ACLs). It is
-updated in place: a generator fix overwrites the affected tiles rather than publishing a second
-copy of the ~1.8 TB tree. Test uploads go under a folder instead (`--prefix validation`), which
-serves at `https://terrain.assets.qgroundcontrol.com/validation/terrarium/...`.
+> **Warning:** there is one production tile tree, and it is overwritten in place. Every production
+> upload with a new version also costs every user their downloaded terrain: QGC deletes its cached
+> tiles and the offline tile sets holding them, and downloads nothing again by itself. Publish only
+> to correct an error, never for a routine improvement.
 
-`upload` (`--production` or `--prefix NAME`, plus a required `--data-version`) runs three steps,
-stopping at the first failure:
+The tree is at the root of the private `qgc-terrain-assets` bucket (us-west-2), served only through
+the CloudFront distribution `E2AZ33YAOTUR6`, without ACLs. A second copy is not kept (~1.8 TB).
+Test uploads go under a folder (`--prefix validation`, one lowercase path segment), served at
+`https://terrain.assets.qgroundcontrol.com/validation/terrarium/...`.
 
-1. **Tiles:** `aws s3 sync` with a one-day max-age. Remote tiles missing locally are deleted only
-   with `--mirror`, which is refused for production: a full build writes every key, and a partial
-   one would wipe the rest.
+`upload` runs three steps and stops at the first failure:
+
+1. **Tiles:** `aws s3 sync` with a one-day max-age, `--workers` processes at once (default 16, or
+   the CPU count if lower), one per `<zoom>/<x>` directory. Failed directories are listed, and a
+   rerun retries them. Remote tiles missing locally are deleted only with `--mirror`, which is
+   refused for production.
 2. **CloudFront invalidation** of `<target>/terrarium/*`, waiting until it completes.
-3. **Metadata:** `ATTRIBUTION.txt`, then `tilejson.json` with `version` set to `--data-version`
-   and the `notice`, both with a five-minute max-age. `tilejson.json` goes last, so the new
-   version appears only once everything else is in place.
+3. **Metadata:** `ATTRIBUTION.txt`, then `tilejson.json` with `version` (`--data-version`) and the
+   `notice`, both with a five-minute max-age.
 
-The order is the safeguard. QGC clears its cached tiles when the data version changes (see
-[Required QGC Client Changes](#required-qgc-client-changes)). If CloudFront could still serve
-an old tile after the new version is visible, a client would fetch and cache it under the new
-version for good. If the invalidation fails or its wait times out, the metadata is not uploaded;
-rerun `upload` to finish.
+The order matters. If CloudFront could still serve an old tile once the new version is visible, a
+client would cache it under the new version for good. So if the invalidation fails or times out, no
+metadata is uploaded; rerun `upload` to finish.
 
-Before anything is uploaded to production, `upload` also refuses:
+A production upload is also refused without:
 
-- **A partial build:** every z9 job must have a done marker, and the z0 tile must be newer than
-  the newest one. Overviews of a partial build would replace the world's z0–z8 tiles with mostly
-  sea level, and overviews older than the jobs would publish stale low zooms.
-- **A version that does not rise:** `--data-version` must be higher than the `version` in the
-  live `tilejson.json` (read from S3, not CloudFront). Reusing a version would skip every
-  client's cache refresh. Rerunning after a failed invalidation is fine: that run never
-  published its version.
-- **An unchecked build:** a passing [whole-build check](#whole-build-check) must be newer than
-  the overviews, so every tile was checked after the last change.
+- **A complete build:** every z9 job done, and the z0 tile newer than the newest job. Otherwise the
+  world's low zooms would be replaced by mostly sea level, or stale ones.
+- **A higher version:** above the `version` in the live `tilejson.json` (read from S3). A reused
+  version would skip every client's refresh.
+- **A passing [check](#whole-build-check)** newer than the overviews.
+- **`--notice TEXT`**, which QGC shows when it discards its cache.
 
-**Data version:** `MAJOR.MINOR.PATCH` in TileJSON's `version` field, compared numerically. QGC
-only checks it for equality. Format changes are not updates (see
-[Design Decisions](#design-decisions)).
+**Data version** is `MAJOR.MINOR.PATCH`. QGC only compares it for equality, once at startup. A
+format change is not a version update (see [Design Decisions](#design-decisions)).
 
-**Notice:** production uploads require `--notice TEXT`, which QGC shows when it discards its
-cached tiles for the new version. `--notice-severity critical` is for errors users must act on:
-say what was wrong, where and since when, and what to do (re-plan terrain-following missions;
-ArduPilot users clear `/APM/TERRAIN`, since updated tiles never replace vehicle terrain caches).
-The default `info` is for routine improvements. Each upload replaces the notice, so a client
-that skips a release never sees the skipped notice: restate any guidance users must still act
-on in later critical notices.
+**Notice:** say what was wrong, where and since when, and what to do (re-plan terrain-following
+missions; ArduPilot users clear `/APM/TERRAIN`). Each upload replaces the notice, so restate in
+later notices any guidance users must still act on.
+
+**After an upload**, run both of these:
+
+- `verify-upload` compares every local tile's MD5 with the object's ETag (`aws s3 sync` exiting 0
+  is otherwise the only evidence). Extra remote objects are counted but do not fail it. Run it
+  before the instance and its build are gone; a full tree takes an estimated hour.
+- `fetch` downloads the z13 tiles of jobs through CloudFront (`--sample-jobs N` or `--job Z/X/Y`)
+  into a directory of its own, for `validate`. This is the only check of what clients receive.
 
 **Publishing a fix:**
 
 1. Fix the generator and add a regression test (see [Unit Tests](#unit-tests)).
-2. Regenerate, run `overviews`, then `check`, and `validate` the affected areas and a random
-   sample.
-3. `diff` the new build against the previous one to confirm the fix changed only what it should
-   (see [Comparing Builds](#comparing-builds)).
-4. Upload to a test prefix and inspect it, then `upload --production` with a higher
-   `--data-version` and a `critical` notice.
-
-Missing keys return **403**, not 404: CloudFront's access to the bucket excludes listing.
-
-### Modules
-
-| Module | Purpose |
-| ------ | ------- |
-| [`tilemath.py`](tilemath.py) | Web Mercator tile bounds and lon/lat conversions; `MAX_ZOOM`, `JOB_ZOOM` (pure Python) |
-| [`heights.py`](heights.py) | Sea level and the 0.25 m height step, shared by the encoder and the metadata (pure Python) |
-| [`copernicus.py`](copernicus.py) | Cell naming, tile lists, GLO-30/GLO-90 cell map, cell selection |
-| [`terrarium.py`](terrarium.py) | Terrarium encode/decode, 0.25 m rounding, height averaging, PNG I/O |
-| [`generate.py`](generate.py) | Per-lattice grids, void fill, warp, pyramid, overviews, process pool |
-| [`jobs.py`](jobs.py) | Tile paths (`TILES_DIR`), job done markers, bounded job scheduling and validation job selection (pure Python) |
-| [`validate.py`](validate.py) | Source, ArduPilot and Tilezen checks, their pass/fail thresholds, per-job worker pool |
-| [`check.py`](check.py) | Whole-build check of every tile: structure, seams, height jumps |
-| [`compare.py`](compare.py) | Tile-by-tile comparison of two builds |
-| [`stats.py`](stats.py) | Tile count and size report per zoom |
-| [`ardupilot.py`](ardupilot.py) | Independent numpy reader for ArduPilot's SRTM1 `.hgt` cells |
-| [`metadata.py`](metadata.py) | `tilejson.json` and `ATTRIBUTION.txt` contents |
-| [`upload.py`](upload.py) | `aws` commands for tile sync, CloudFront invalidation and metadata; cache policy |
-| [`cli.py`](cli.py) | `generate`, `overviews`, `validate`, `stats`, `check`, `diff`, `upload` subcommands |
-
-## Safeguards Against Known Terrain Bugs
-
-ArduPilot's terraingen shipped several conversion bugs that put wrong terrain on vehicles
-([#15252](https://github.com/mavlink/qgroundcontrol/issues/15252)). Each class and how this
-pipeline handles it, plus one class this pipeline had itself (the antimeridian):
-
-| Bug class | Risk here | Prevention | Caught by |
-| -------------- | --------- | ---------- | --------- |
-| Land written as 0 m after an ocean tile (state leaking between tiles) | Missing cells or gaps read as ocean | Each job starts from fresh arrays in its own process; GLO-90 fills GLO-30's gaps; coverage is by whole cells | Unit tests; source check; ArduPilot land-as-sea count; `check` seams on every tile |
-| Voids written as 0 m | Source nodata becomes sea level | Voids interpolated; unfillable voids fail the job | Unit tests (small void filled, large void fails, ocean untouched); `check` seams on every tile |
-| Wrong interpolation at 1° cell edges | Clamping at each file's edge | Cells of one lattice merged into one grid per job | Unit test (exact ramp across borders); source check samples cell borders |
-| Land written as 0 m along the antimeridian (found in this pipeline, fixed) | The cell across 180° never read, so the last pixels had no data on one side | Cell selection wraps longitudes; that cell is placed 360° away | Unit test (exact ramp up to 180°E); `taveuni-180e`/`taveuni-180w` sample areas; `check` seams across 180° |
-| Horizontal drift from two-step offset math | Misregistered pixels, worse at high latitude | GDAL does all georeferencing from exact tile bounds; mixed lattices warped, not merged | Unit tests (exact ramp across a longitude band); source check; ArduPilot offset |
-| Old bad data indistinguishable from fixed data | Stale tiles in CloudFront and client caches | Data version in `tilejson.json`, required to rise and published only after the CloudFront invalidation completes; QGC clears its tile cache when the version changes and shows the required notice | `upload` order, version and notice tests |
+2. Regenerate, run `overviews`, then `check`, and `validate` the affected areas and a random sample.
+3. `diff` against the previous build to confirm only the intended tiles changed.
+4. Upload to a test prefix and inspect it, then `upload --production` with a higher version and a
+   notice.
+5. `verify-upload --production`, then `fetch` and `validate` a random sample and the fixed jobs.
 
 ## Validation
 
-`terrain_tiles.py validate` checks completed jobs and exits nonzero on any problem. Run it on
-the sample areas before a global run, and on a random sample of jobs before uploading to
-production:
+`validate` checks completed jobs for accuracy and exits nonzero on any problem. Run it on the
+sample areas before a global run, on a random sample before a production upload, and on a `fetch`ed
+sample after it. Without `--job` or `--sample-jobs` it validates every completed job. Each worker
+needs about 1–1.5 GB of memory (`--workers`, default 1).
 
-- No option validates every completed job; `--sample-jobs N` validates N random land jobs
-  (reproducible with `--seed`; ocean jobs have nothing to compare); `--job Z/X/Y` (repeatable)
-  validates specific jobs.
-- Each worker decodes and checks one job at a time and only the result rows are kept, so memory
-  stays around 1–1.5 GB per worker regardless of job count. `--workers N` (default 1) validates N
-  jobs at once, each in its own process; the checks mostly wait on downloads, so this divides the
-  wall time of a `--sample-jobs` run by about N. Source samples are seeded by `--seed` and the
-  job, so results do not depend on the worker count.
-- A job whose tiles cannot be read, or a source or ArduPilot check that fails outright (e.g. a
-  download that outlasts its retries), is reported as a problem for that job and the run
-  continues; a failed Tilezen check only prints a warning. Downloads (`common.net`) retry
-  connection errors, timeouts and 5xx, 408 and 429 responses; other HTTP errors fail at once.
+| Check | Compares | Fails when |
+| ----- | -------- | ---------- |
+| Copernicus source | `--samples` z13 pixels per job (default 400), half near 1° cell borders, against a bilinear sampler independent of the generator | Error above 50 m |
+| ArduPilot AW3D30 | Every pixel against ArduPilot's SRTM1 cells from `terrain.ardupilot.org` | Land written as sea > 1% of land; pixels more than 50 m too low > 5% of land with slope < 0.5; horizontal offset > 40 m |
+| Tilezen | Sub-pixel offset on rugged tiles | Never (informational) |
 
-1. **Copernicus source (correctness of our pipeline).** Decoded z13 pixels against a
-   point-bilinear sampler written independently of the generator: it reads the 2×2 source
-   pixels around each pixel center directly, crossing into the east/south neighbor cell at
-   edges. Each job gets exactly `--samples` samples (default 400): half within two pixels of
-   the 1° cell borders it crosses, the rest uniform (all uniform if it crosses none). z13 pixels
-   are finer than the source everywhere, so the expected error is the rounding alone: mean
-   ~0.06 m, max 0.125 m. Jobs on a spacing band or GLO-90 border show a few meters, up to ~15 m,
-   because the sampler leaves out neighbors on a different lattice. **Fails above 50 m**, which
-   only a pipeline bug produces.
-2. **ArduPilot AW3D30 (independent dataset).** Every pixel of the job against ArduPilot's SRTM1
-   cells from `terrain.ardupilot.org` (JAXA AW3D30 repackaged as `.hgt`), read by a plain-numpy
-   pixel-is-point sampler that shares no georeferencing code with the generator. Reports bias,
-   land written as sea, pixels more than 50 m too low (the unsafe direction), and a least-squares
-   horizontal offset in meters, reported as `n/a` on terrain too planar to tell a shift from a
-   vertical bias. Too-low pixels are only judged where the slope is under 0.5; on
-   steeper ground the datasets' horizontal offset alone produces such differences. **Fails** if
-   land-as-sea exceeds 1% of land, too-low exceeds 5% of gentle land, or the offset exceeds
-   40 m.
-3. **Tilezen (informational).** Sub-pixel offset of today's client dataset on the most rugged
-   z13 tiles, to see how far terrain moves when the client switches.
+In the source check, expect a mean around 0.06 m and a max of 0.125 m (rounding only). Jobs on a
+spacing-band or GLO-90 border show up to ~15 m, because the sampler leaves out neighbors on a
+different lattice.
 
 ### Whole-build Check
 
-`validate` measures accuracy on a sample of jobs. `check` reads **every** tile, so a fault in a
-job the sample missed cannot reach an upload; a production upload requires a passing check newer
-than the overviews. Modeled on the tools ArduPilot added after the terraingen bugs
-(`offline_check.py`, `find_steep.py`), it reports:
+`validate` samples; `check` reads **every** tile, so a fault in an unsampled job cannot reach
+production. It reports:
 
-- **Structure:** each tile of a completed job and every parent of an existing tile exists, is a
-  readable 256×256 RGB PNG, has heights on the 0.25 m steps within −500..9000 m, and is the
-  shared sea PNG if it is all sea.
-- **Seams:** at every tile boundary, including between independently generated jobs and across
-  the antimeridian, the mean jump across the boundary must stay within 3× the mean step beside it
-  (+0.5 m for rounding). Real terrain is as steep across a boundary as beside it; a misplaced,
-  stale or zeroed tile is not.
+- **Structure:** every tile of a completed job and every parent exists, is a readable 256×256 RGB
+  PNG on 0.25 m steps within −500..9000 m, and is the shared sea PNG if all sea.
+- **Seams:** at every tile boundary, including between jobs and across the antimeridian, a mean jump
+  above 3× the mean step beside it (+0.5 m).
 - **Jumps:** neighboring pixels more than 1,000 m apart (or 2× the pixel's ground size at coarse
-  zooms, where pixels average large areas).
+  zooms).
+- **Holes:** at z13, up to four sea-level pixels enclosed by land 25 m or higher (pixels within two
+  of a tile edge are not judged).
 
-Overview tiles with missing children (a partial build, filled with sea level by design) get the
-structural checks only. Each job reads the edge tiles of its east and south neighbors, so memory
-stays per job. It costs about 1.5 ms of CPU per tile (measured on the sample areas), so roughly
-40 minutes on 64 vCPUs for a full build. On the sample areas the check passes, and it caught each
-of three faults planted in real tiles (two swapped z13 tiles, a z13 tile zeroed on land, a z12
-tile copied from another continent) on all four sides.
+Overview tiles with missing children get the structure checks only. A full build takes roughly 40
+minutes on 64 vCPUs.
+
+Findings that are in the source are listed in [`accepted_findings.txt`](accepted_findings.txt)
+(`--accepted`; its header gives the line format). Each is accepted only up to the size it was
+reviewed at, and `check` names entries that no longer occur so you can remove them.
+
+**Add a finding only after `validate --tile Z/X/Y` reports it as in the source.** That compares
+every pixel behind the finding with the source height of that very pixel (within 1 m). A passing
+`validate --job` is not enough: it samples 400 of 16.7M pixels and never reads coarser tiles.
 
 ### Comparing Builds
 
-`diff --out NEW --against OLD` compares two local builds tile by tile: per zoom, how many tiles
-are identical, changed (with the largest height change), added, removed or unreadable, then the
-largest changes. An unreadable tile counts as changed instead of stopping the run; `check` says
-why. `--list FILE` streams the changed and added tile paths to a file, which is what an upload
-of only the changes would send (see [Open Items](#open-items)). Both builds must be local; the
-previous one is gone once its instance is, so keep its volume or sync it down before
-regenerating.
+`diff --out NEW --against OLD` compares two local builds tile by tile and reports identical,
+changed, added, removed and unreadable tiles per zoom. `--list FILE` writes the changed and added
+paths. Keep the previous build (its volume, or a synced copy) before regenerating.
 
 ### Expected Differences Between Datasets
 
-- **~8–20 m horizontal offset, mostly north–south.** Copernicus sits about 0.3–0.45 of a 1″
-  pixel north of both AW3D30 and Tilezen. Comparing the raw Copernicus cells to AW3D30 on their
-  native grids, with none of this code involved, shows the same offset, so it is a property of
-  the datasets, not the pipeline.
-- **A few meters of bias.** Different sensors and epochs (TanDEM-X radar 2011–2015, JAXA
-  optical stereo 2006–2011).
-- **Tens of meters on cliffs, coastlines, snow and ice.** Raw Copernicus is more than 50 m below
-  AW3D30 on up to 3.3% of gentle land above 5,000 m near Everest (radar penetration into snow,
-  glacier change, AW3D30 void fill), but under 0.2% below 5,000 m. Hence the 5% limit for
-  too-low pixels; real failures are far above it.
+These come from the datasets, not the pipeline:
 
-Run against tiles from the first version of this pipeline, which treated GLO-30's missing cells
-as ocean, the validator flagged the Aragats job: 97.6% of its land written as sea.
+- **~8–20 m horizontal offset, mostly north–south**, between Copernicus and both AW3D30 and Tilezen.
+- **A few meters of bias** (different sensors and epochs).
+- **Tens of meters on cliffs, coastlines, snow and ice.** Above 5,000 m Copernicus is more than 50 m
+  below AW3D30 on up to 3.3% of gentle land; below that, under 0.2%.
+- **Sea level on Antarctic ice shelves.** Copernicus gives 0 m over parts of floating shelves. Job
+  `9/126/408` fails the land-as-sea limit for this reason, though its tiles match the source.
+- **An offset over the limit on flat ice.** Job `9/234/408` fits a 50 m offset although its heights
+  agree with AW3D30: the surface is too flat for the fit to mean much.
 
 ### Sample Areas
 
@@ -404,166 +208,168 @@ as ocean, the validator flagged the Aragats job: 97.6% of its land written as se
 | `aragats` | Inside a GLO-90 gap-fill cell |
 | `armenia-40n` | GLO-90 north of GLO-30, where the pixel areas leave a gap to fill |
 | `caucasus-42n` | GLO-30 north of GLO-90, where the pixel areas overlap |
-| `taveuni-180e`, `taveuni-180w` | Land crossed by the antimeridian: the jobs either side of 180° |
+| `taveuni-180e`, `taveuni-180w` | Land on both sides of the antimeridian |
 
 ## Size and Cost Estimates
 
-For a full z0–z13 build. These are planning estimates for the infrastructure sign-off in
-[#15090](https://github.com/mavlink/qgroundcontrol/issues/15090); measure a trial run on the
-real instance before relying on the run time.
-
-### Size
-
-Mean tile sizes measured on the sample areas (`stats`). The samples are land-heavy and
-mountainous, so these are upper estimates; flat land and ice compress better.
-
-| Zoom | 13 | 12 | 11 | 10 | 9 |
-| ---- | -- | -- | -- | -- | - |
-| Mean land tile | 37 KB | 48 KB | 61 KB | 74 KB | 84 KB |
-| Land tiles (approx.) | 32.5M | 8.1M | 2.0M | 0.5M | 0.13M |
-| Total | 1,190 GB | 390 GB | 125 GB | 37 GB | 11 GB |
-
-z13 tiles compress best because they upsample the ~30 m source. "Land tiles" are tiles touching
-a Copernicus cell (8.1M at z12, counted; the other zooms scale by 4). Web Mercator stretches
-Greenland and Antarctica, so this is about half of each zoom.
+Planning estimates for a full z0–z13 build. Run a small `--bbox` build and upload it to a test
+prefix first, and read the rates from the `[progress]` lines.
 
 | | Amount |
 | --- | ------ |
-| Objects, z0–z13 | 89.5M (every key exists, ocean included) |
+| Objects | 89.5M (every key exists, ocean included) |
 | Land tiles | ~1.75 TB |
-| Ocean tiles | ~46M × 564 B ≈ 26 GB |
-| Total | **~1.8 TB** |
+| Ocean tiles | ~35 GB |
+| Total size | **~1.8 TB** |
+| Disk | ~1.8 TB, all at once: a production upload takes one complete local build |
+| Instance | c7gd.16xlarge (64 vCPU, 128 GiB, 2×1.9 TB NVMe, $2.903/hour); a c7gd.8xlarge's 1.9 TB is too tight |
+| Generation time | ~11 hours (projected, not measured) |
+| Upload time | Not measured with parallel syncs; a single sync took 40 hours. S3 may throttle above ~3,500 PUTs/s until it has scaled |
 
-### Cost
+| Cost (AWS list prices, late 2026; recheck) | |
+| --- | --- |
+| One-time: S3 PUT requests | ~$450 |
+| One-time: EC2 generation and upload | ~$32 and up to ~$116 |
+| One-time total | **~$480–600** (reading Copernicus and same-region transfer are free) |
+| Monthly: S3 storage | ~$41 |
+| Monthly: CloudFront | Free up to 1 TB and 10M requests; then ~$4 per 1M z13 tile requests. Requests run out first |
 
-AWS list prices assumed (checked October 2026; check again before sign-off): S3 Standard
-us-west-2 $0.023/GB-month and $0.005 per 1,000 PUT; inter-region transfer from eu-central-1
-$0.02/GB; c7gd.16xlarge in eu-central-1 ~$3.36/hour (64 vCPU, 128 GiB, 2×1.9 TB NVMe);
-CloudFront $0.085/GB and $0.01 per 10,000 HTTPS requests beyond the always-free 1 TB and 10M
-requests a month.
+## Source Data
 
-| One-time | Basis | Cost |
-| -------- | ----- | ---- |
-| S3 PUT requests | 89.5M objects | ~$450 |
-| Transfer eu-central-1 → us-west-2 | ~1.8 TB | ~$36 |
-| Reading Copernicus | Same-region AWS Open Data | $0 |
-| EC2 c7gd.16xlarge | ~1–2 days, see below | ~$80–160 |
-| **Total** | | **~$570–650** |
+[Copernicus DEM](https://registry.opendata.aws/copernicus-dem/) on AWS Open Data, read over HTTPS as
+Cloud Optimized GeoTIFFs:
 
-| Ongoing | Basis | Cost |
-| ------- | ----- | ---- |
-| S3 storage | ~1.8 TB | ~$41/month |
-| CloudFront within the free tier | ≤ 1 TB and ≤ 10M requests a month | $0 |
-| CloudFront beyond the free tier | Per 1M z13 tile requests (~37 GB) | ~$4 |
+- **GLO-30** (`copernicus-dem-30m`, eu-central-1): 26,450 1°×1° cells.
+- **GLO-90** (`copernicus-dem-90m`) fills the 25 cells GLO-30 omits (Armenia, Azerbaijan and their
+  borders). Without it those mountains would be written as sea level.
+- Cells absent from both `tileList.txt` files are ocean. Inside a cell, ocean is 0 m, not nodata.
 
-Requests run out before bytes: 10M free requests is about 370 GB of z13 tiles.
+Pixel centers sit on whole multiples of the resolution (GeoTIFF `AREA_OR_POINT=Point`). A pixel
+centered on a whole degree belongs to the cell south (top row) or east (first column) of it.
+Latitude spacing is 1″ everywhere in GLO-30; longitude spacing widens with latitude:
 
-**Run time.** Generation needs roughly 10 CPU-seconds per land job and much less per ocean job,
-so about 400 CPU-hours for the ~127k land jobs: about 6 hours on 64 vCPUs. Uploading 89.5M
-objects dominates. The upload runs from eu-central-1 to us-west-2, where a request takes about
-150 ms, so the AWS CLI's default of 10 concurrent requests manages under a hundred PUTs a second:
-days to weeks for a full upload. Raise it, e.g.
-`aws configure set s3.max_concurrent_requests 256 --profile <profile>`, for about 1,000–3,000
-PUTs a second, roughly 8–25 hours.
+| Latitude | 0–50° | 50–60° | 60–70° | 70–80° | 80–85° | 85–90° |
+| -------- | ----- | ------ | ------ | ------ | ------ | ------ |
+| Longitude spacing | 1″ | 1.5″ | 2″ | 3″ | 5″ | 10″ |
 
-**Disk.** Tiles are written locally, then uploaded, so the run needs ~1.8 TB of scratch.
-A c7gd.8xlarge (1.9 TB NVMe, ~$1.68/hour) is too tight; use a c7gd.16xlarge. Uploading in
-batches and deleting is not an option: a production upload takes one complete local build.
+GLO-90 cells are 3″×3″.
 
-For comparison, the original #15090 estimate (z12, full precision) was 22.4M objects, ~$112 in
-PUT fees and ~400 GB.
+The Copernicus attribution notices are in `metadata.ATTRIBUTION_NOTICES` and are published as
+`ATTRIBUTION.txt` and `tilejson.json` `attribution`.
+
+## Pipeline
+
+The unit of work is one **z9 job** (16×16 z13 tiles); 262,144 cover the globe. `generate` writes
+z9–z13 per job ([`generate.py`](generate.py)), and `overviews` builds z0–z8 from z9. A job with no
+source cells writes the shared sea PNG. These rules keep the output correct:
+
+- Cell selection wraps longitude, so jobs at ±180° read the cell across the antimeridian.
+- Cells on the same source lattice are merged by exact pixel copy, so interpolation is continuous
+  across 1° edges.
+- Different lattices (longitude bands, GLO-90) are never merged directly, which would shift the
+  coarser data by up to a pixel. Each pixel is interpolated once, from the lattice of its own cell.
+- Voids (source nodata) within ~3 km of data are interpolated. A larger void **fails the job**
+  instead of being written as sea level. Ocean (no cell) is never filled.
+- GDAL does all georeferencing from exact tile bounds.
+- Lower zooms average decoded heights, never encoded RGB, and round only when encoding.
+- In `overviews`, missing children count as sea level.
+
+## Design Decisions
+
+Changing any of these changes the format older QGC builds read, so it cannot be published in place:
+it needs a new path (e.g. `terrarium2/`) and a QGC release.
+
+- **Source: Copernicus only, no lidar overlay.** One dataset feeds both map and vehicle with no
+  mixed-source seams. Tilezen's higher-resolution lidar is regional and frozen around 2017.
+- **Max zoom z13.** The source is ~30 m; z12 pixels undersample it below ~37° latitude, which
+  matters for vehicles using `TERRAIN_SPACING = 30`.
+- **Height step 0.25 m.** ArduPilot rounds again to whole meters, so this changes ~4% of
+  `TERRAIN_DATA` values by 1 m (never more, no bias), while halving tile size by removing noise
+  digits. A 1 m step was rejected: the double rounding errs by up to ~1 m and changes 14%.
+- **Vertical datum EGM2008, unconverted.** ArduPilot's data uses EGM96; the difference is a median
+  0.2 m, 99% within 2.5 m, at most ~9.5 m. ArduPilot's arming correction (`TERRAIN_OFS_MAX`) absorbs
+  a local offset.
+- **Surface model.** Copernicus is a DSM, as is ArduPilot's AW3D30, so trees and buildings are part
+  of the surface.
+
+## Required QGC Client Changes
+
+QGC reads these tiles through `QGCTerrainElevationProvider`
+(`src/MapTiles/Providers/ElevationMapProvider.h`) for GeoMap, offline tile sets, mission planning
+and vehicle terrain ([#15506](https://github.com/mavlink/qgroundcontrol/issues/15506)). Any client
+of the tiles must do the following. QGC does all of it except the grid point positions in item 7.
+
+1. **URL and zoom.** Zooms 0 to 13; derive deeper zooms from the z13 ancestor.
+2. **Own cache identity.** QGC's tile cache keys on provider and x/y/z and never expires tiles, so
+   these tiles need their own provider key (`QGC Terrain`, permanent cache id 42). The retired
+   Tilezen ids (`UrlFactory::kRetiredCacheIds`) are deleted from caches and never reused.
+3. **Follow the data version** (`TerrainDataMonitor`, `QGCTileCacheDatabase::updateDataVersion`):
+   - Fetch `tilejson.json` once at startup. Fetch no tile from the network before that succeeds, or
+     it would be cached under the wrong version. If it fails, keep the cache and stored version,
+     keep serving cached tiles, and retry when a tile is next needed from the network.
+   - Store the version in the tile cache database, not in settings. If the published `version`
+     differs, delete this provider's cached tiles and offline tile sets and record the new version in
+     one transaction. With no recorded version, just record it. Download nothing again
+     automatically.
+   - Never discard silently: show the `notice` in a dialog that needs acknowledging, since saved
+     plans, missions and vehicle SD card terrain are not fixed by deleting tiles. Say that data was
+     corrected even without a notice.
+   - Import terrain from another tile cache only if it records the same version.
+4. **403 is a failure, not ocean.** Every key exists, and missing keys return 403 (not 404) because
+   CloudFront cannot list the bucket. Never cache or decode a 403 as sea level.
+5. **Attribution.** Credit the Copernicus notice; QGC does so in the user guide
+   (`docs/en/qgc-user-guide/fly_view/geoview.md`).
+6. **Vertical datum.** Heights are above EGM2008; compare vehicle or GPS altitudes in the same datum.
+7. **Vehicle terrain** ([#15252](https://github.com/mavlink/qgroundcontrol/issues/15252)):
+   - Round heights to the nearest meter for `int16`; truncating reports ground low, the unsafe
+     direction.
+   - Open: QGC's grid point positions differ from `AP_Terrain`'s by up to half a grid spacing at 60°
+     latitude ([#15515](https://github.com/mavlink/qgroundcontrol/issues/15515), background in
+     [#15252](https://github.com/mavlink/qgroundcontrol/issues/15252#issuecomment-6255256391)).
+     `TerrainProtocolHandlerTest` pins QGC's current positions.
+   - Updated tiles never reach a vehicle's SD card cache unless ArduPilot raises
+     `TERRAIN_VERSION_MINOR_MIN` or the user clears `/APM/TERRAIN`. Coordinate a bug affecting
+     vehicle terrain with ArduPilot.
+   - QGC never writes ArduPilot `.DAT` files; that would mean tracking ArduPilot's block format.
+
+## Safeguards Against Known Terrain Bugs
+
+ArduPilot's terraingen shipped conversion bugs that put wrong terrain on vehicles
+([#15252](https://github.com/mavlink/qgroundcontrol/issues/15252)). Keep these protections and
+their tests when changing the pipeline.
+
+| Bug class | Prevention | Caught by |
+| --------- | ---------- | --------- |
+| Land written as 0 m after an ocean tile (state leaking between tiles) | Fresh arrays per job; GLO-90 fills GLO-30's gaps; coverage by whole cells | Unit tests, source check, ArduPilot land-as-sea, `check` seams |
+| Voids written as 0 m | Voids interpolated; unfillable voids fail the job | Unit tests, `check` seams |
+| Clamped interpolation at 1° cell edges | Same-lattice cells merged into one grid | Unit test, source check on cell borders |
+| Land written as 0 m along the antimeridian (found here, fixed) | Cell selection wraps longitude | Unit test, `taveuni-*` areas, `check` seams |
+| Horizontal drift from two-step offset math | GDAL georeferencing from exact bounds; mixed lattices warped | Unit tests, source check, ArduPilot offset |
+| Old bad data indistinguishable from fixed data | Rising data version, published after invalidation; clients clear caches | `upload` order, version and notice tests |
 
 ## Unit Tests
 
-[`../tests/test_terrain.py`](../tests/test_terrain.py) (stdlib only) covers tile math, cell
-naming and selection, GLO-90 gap filling in the cell map, bounded job scheduling, the CLI's
-argument checks, and the upload targets, cache policy, publish order and production checks;
-[`../tests/test_net.py`](../tests/test_net.py) covers the download retry policy. [`../tests/test_terrain_pipeline.py`](../tests/test_terrain_pipeline.py) needs the
-`terrain` group and skips without it. Its core tests write small synthetic Copernicus-style
-cells holding a **linear height ramp** in lon/lat: bilinear interpolation reproduces a linear
-field exactly, so every generated pixel must equal the analytic ramp at its center. That checks
-mosaic, lattice alignment, warp and Mercator math together, with no network. Cases:
-
-- Same-resolution cells: exact across 1° borders.
-- Same-resolution merge: reads only whole-pixel windows and matches `rasterio.merge` bit for bit
-  on bounds where its windows are fractional; a cell off the lattice is rejected.
-- Cells in two longitude bands: exact across the band boundary, and a job's heights do not
-  change when the cells it buffers include another lattice (checked on a nonlinear field, which
-  a ramp cannot do).
-- GLO-90 beside GLO-30: the lattice gap is filled, never sea.
-- Missing cells stay sea level, and void filling never spreads land into them.
-- Small voids are interpolated; unfillable voids fail the job.
-- Rounding: nearest 0.25 m step, error at most half a step, no bias; near-zero tiles become sea.
-- The validation sampler interpolates across east and south cell edges; source samples match the
-  requested count, and a job with none to compare is reported instead of crashing.
-- A broken worker pool counts every unfinished job as failed; in `validate`, `check` and `diff`
-  a failing or broken worker is reported as a problem instead of ending the run.
-- Validation gates: each source and ArduPilot threshold at and past its limit, a planted
-  land-as-sea block found by the ArduPilot comparison, and the exit status that follows; the
-  ArduPilot cell cache keeps downloads and 404s on disk and raises other HTTP errors.
-- `check`, `stats` and `diff` run with rasterio unavailable.
-- The antimeridian: a job ending at 180°E matches the ramp exactly up to its last pixel, the
-  validation sampler interpolates across 180°, and `check` finds a seam planted across it.
-- The whole-build check: each structural fault is reported; seams are flagged only when the jump
-  dwarfs the steps beside it (not on steep real slopes); planted faults (missing tile, seam
-  inside a job, seam between jobs, jump, missing parent) are found and block the passed marker;
-  partial-build overviews are not flagged. `diff` counts identical, changed, added, removed and
-  unreadable tiles and streams the changed and added ones to the list file.
-- Encoding round trip, clamping, averaging heights not RGB, pyramid placement, overviews,
-  TileJSON contents, offset fit recovery, and `.hgt` parsing.
+- [`../tests/terrain/test_terrain.py`](../tests/terrain/test_terrain.py) (stdlib only): tile math, cell selection,
+  job scheduling, CLI checks, upload safeguards, `verify-upload` and `fetch`.
+- [`../tests/terrain/test_terrain_pipeline.py`](../tests/terrain/test_terrain_pipeline.py) (needs the `terrain`
+  group, skips without it): generation, validation, `check` and `diff`. Core tests generate from
+  synthetic cells holding a linear height ramp, which bilinear interpolation reproduces exactly, so
+  every output pixel is checked with no network.
+- [`../tests/common/test_net.py`](../tests/common/test_net.py): the download retry policy.
 
 ```bash
-cd tools && uv run --group test --group terrain pytest -q tests/test_terrain.py tests/test_terrain_pipeline.py
+cd tools && uv run --group test --group terrain pytest -q tests/terrain/test_terrain.py tests/terrain/test_terrain_pipeline.py
 ```
-
-## Running
-
-```bash
-TT="uv run --project tools --group terrain python tools/terrain_tiles.py"
-$TT generate --out build/terrain --area all
-$TT validate --out build/terrain
-$TT validate --out build/terrain --sample-jobs 200 --workers 16   # After a global run
-$TT overviews --out build/terrain
-$TT stats --out build/terrain
-$TT check --out build/terrain                         # Every tile; required for production
-$TT diff --out build/terrain --against build/terrain-previous --list changed.txt
-$TT upload --out build/terrain --prefix validation --data-version 0.1.0 --profile qgc-terrain --dryrun
-$TT upload --out build/terrain --production --data-version 1.0.0 --notice "Initial terrain data" --profile qgc-terrain --dryrun
-```
-
-- Jobs are bound by source reads. Run the global `generate --all` on EC2 in eu-central-1, next
-  to the source buckets; from elsewhere a job takes 10–100 s.
-- GDAL's block cache is capped at 512 MB per process (`GDAL_ENV`); its default, 5% of physical
-  RAM, would be multiplied by every pool worker.
-- A source read that stalls (no connection within 30 s, or under 1 byte/s for 60 s) fails its job
-  instead of hanging the run; GDAL's defaults never time out. Rerun to retry it.
-- `check`, `stats` and `diff` need only numpy and Pillow, not rasterio.
-- Generation is resumable: rerunning skips jobs with a done marker (`--force` regenerates).
-  Failed jobs leave no marker and are retried on the next run.
-- `validate` caches tile lists in `<out>/_source/` and ArduPilot cells (~10 MB each) in
-  `<out>/_reference/ardupilot/`.
-- Always `--dryrun` an upload first: it lists the tiles to upload and, with `--mirror`, the
-  tiles to delete. A dry run skips the CloudFront invalidation.
-- For a full upload, raise the CLI's S3 concurrency first (see
-  [Size and Cost Estimates](#size-and-cost-estimates)).
 
 ## Open Items
 
-- Confirm the Copernicus licence attribution wording (`metadata.ATTRIBUTION_NOTICES`).
-- Infrastructure sign-off for the global run: EC2 access in eu-central-1, an instance role for
-  the bucket, and the costs above.
-- Global-run disk: ~1.8 TB of output needs a ≥ 3.8 TB instance (c7gd.16xlarge), since a
-  production upload takes one complete local build.
-- The validation sampler leaves out neighbors on a different lattice at band and GLO-90 edges
-  (renormalizing the rest), so it is approximate within one source pixel of those lines.
-- Upload only changed tiles. Regenerated tiles are newer than their S3 copies, so `aws s3 sync`
-  re-uploads every one of them, even byte-identical ones: ~$450 in PUTs for a full
-  regeneration. `diff --list` already produces the changed and added tiles against a local copy
-  of the previous build; what remains is uploading from that list (or comparing local MD5s with
-  S3 ETags, which needs no previous build).
-- Enable S3 versioning on the bucket, with previous versions expiring after ~30 days, so an
-  update can be rolled back. Only objects an update changed keep an extra copy.
-- Confirm the uploading identity (and the EC2 instance role) may create CloudFront invalidations
-  on `E2AZ33YAOTUR6`.
-- Make the [Required QGC Client Changes](#required-qgc-client-changes) before switching QGC to
-  these tiles.
+- Confirm the Copernicus licence attribution wording (`metadata.ATTRIBUTION_NOTICES`). QGC has no
+  in-app credit unless that review asks for one.
+- Settle vehicle terrain grid point positions
+  ([#15515](https://github.com/mavlink/qgroundcontrol/issues/15515)).
+- Upload only changed tiles: `aws s3 sync` re-uploads every regenerated tile, even byte-identical
+  ones (~$450 in PUTs). `diff --list` already produces the list.
+- Enable S3 versioning on the bucket, expiring old versions after ~30 days, so an update can be
+  rolled back.
+- Confirm the uploading identity (and EC2 instance role) may create invalidations on
+  `E2AZ33YAOTUR6`.

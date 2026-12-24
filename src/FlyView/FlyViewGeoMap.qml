@@ -16,10 +16,13 @@ import QGroundControl.Controls
 import QGroundControl.FlightMap
 import QGroundControl.GeoMap
 
-/// Fly-view 2D/3D map: the GeoMap-engine counterpart of FlyViewMap.
+/// Fly-view 2D/3D map.
 /// Fly-view specific map content (vehicle items, trajectory, ...) lands here.
 GeoMapView {
     id: root
+
+    property bool pipMode: false
+    readonly property alias rtkFitCoordinates: baseStation.fitCoordinates
 
     allowGCSLocationCenter: true
     allowVehicleLocationCenter: true
@@ -128,12 +131,27 @@ GeoMapView {
         }
     }
 
+    FlyViewGeoBaseStation {
+        id: baseStation
+
+        scene: root.scene
+        surfaceModel: root.surfaceModel
+        isSatelliteMap: root.isSatelliteMap
+        vehiclePosition: root._trackedVehicleCoordinate
+        launchPin: launchMarker
+        pipMode: root.pipMode
+    }
+
     // Vehicle home (launch) location
     GeoMapPin {
+        id: launchMarker
+        objectName: "launchMarker"
         scene: root.scene
         surfaceModel: root.surfaceModel
         coordinate: root._activeVehicle ? root._activeVehicle.homePosition : QtPositioning.coordinate()
         visible: root._activeVehicle && root._activeVehicle.homePosition.isValid
+        belowAnchor: baseStation.placeLaunchBelow
+        stemExtension: baseStation.pinExtension
         label: qsTr("L")
     }
 
@@ -141,6 +159,7 @@ GeoMapView {
         model: QGroundControl.multiVehicleManager.vehicles
 
         GeoMapVehicleItem {
+            objectName: "flyViewVehicleMarker"
             scene: root.scene
             surfaceModel: root.surfaceModel
             vehicle: object
@@ -166,8 +185,7 @@ GeoMapView {
         surfaceModel: root.surfaceModel
         missionController: root._missionController
         homeTerrainBias: root._activeVehicleHomeTerrainBias
-        // Same action as PlanMapItems in the QtLocation fly view: clicking a
-        // marker adjusts the vehicle's current mission item (after confirm)
+        // Clicking a marker adjusts the vehicle's current mission item after confirmation
         onItemClicked: (item) => root._confirmSetWaypoint(item.sequenceNumber)
         onGroupClicked: (items, marker) => {
             root._closeMissionItemSelectionPanel()

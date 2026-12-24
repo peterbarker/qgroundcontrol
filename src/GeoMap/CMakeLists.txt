@@ -1,12 +1,14 @@
 # ============================================================================
 # GeoMap Module
-# Experimental custom 2D/3D map engine (preview feature)
+# Custom 2D/3D map engine
 # ============================================================================
 
 target_sources(
     ${CMAKE_PROJECT_NAME}
     PRIVATE
         BilinearUV.h
+        DrapedPolygon.cc
+        DrapedPolygon.h
         ElevationTilePyramid.cc
         ElevationTilePyramid.h
         HeightField.cc
@@ -30,6 +32,10 @@ target_sources(
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Triangulates the polygon in DrapedPolygon.cc
+include(Earcut)
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE earcut_hpp::earcut_hpp)
+
 qt_add_library(GeoMapModule STATIC)
 
 qt_add_qml_module(
@@ -45,6 +51,8 @@ qt_add_qml_module(
     SOURCES
         CheckerboardTextureData.cc
         CheckerboardTextureData.h
+        DrapedPolygonGeometry.cc
+        DrapedPolygonGeometry.h
         FenceWallGeometry.cc
         FenceWallGeometry.h
         FlightPathGeometry.cc
@@ -74,13 +82,18 @@ qt_add_qml_module(
         GeoMapCircle.qml
         GeoMapCircleVisuals.qml
         GeoMapControls.qml
+        GeoMapCorridorScanVisual.qml
+        GeoMapDragHandle.qml
+        GeoMapDrapedArea.qml
         GeoMapDropLine.qml
         GeoMapDropShadow.qml
+        GeoMapEditToolbar.qml
         GeoMapFenceWall.qml
         GeoMapFlightPath.qml
         GeoMapFWLandingPatternVisual.qml
         GeoMapGeoFenceVisuals.qml
         GeoMapLandingPatternVisuals.qml
+        GeoMapLoiterCircle.qml
         GeoMapMarkerMouseArea.qml
         GeoMapMissionArrow.qml
         GeoMapMissionDirectionArrows.qml
@@ -88,10 +101,19 @@ qt_add_qml_module(
         GeoMapMissionItems.qml
         GeoMapMissionLabel.qml
         GeoMapMissionPath.qml
+        GeoMapMissionSplitIndicator.qml
+        GeoMapPathRibbon.qml
         GeoMapPin.qml
         GeoMapPolygon.qml
+        GeoMapPolygonVisuals.qml
+        GeoMapPolyline.qml
+        GeoMapPolylineVisuals.qml
         GeoMapRallyPoint.qml
         GeoMapSegmentArrow.qml
+        GeoMapSegmentLengthLabel.qml
+        GeoMapSplitHandle.qml
+        GeoMapStructureScanVisual.qml
+        GeoMapTransectStyleVisuals.qml
         GeoMapVehicleItem.qml
         GeoMapView.qml
         GeoMapVTOLLandingPatternVisual.qml

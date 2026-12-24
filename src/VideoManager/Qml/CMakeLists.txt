@@ -13,20 +13,22 @@ qt_add_qml_module(
     QML_FILES
         CameraPinchZoom.qml
         NoVideoPlaceholder.qml
+        OnScreenCameraTrackingController.qml
+        TelemetryOverlayText.qml
         ThermalVideoOverlay.qml
-        UVCCameraFormatComboBox.qml
         UVCControlSlider.qml
-        UVCRecordingCodecComboBox.qml
-        UVCStatsGroup.qml
-        UVCVideoOutput.qml
         VideoDecodingSettingsGroup.qml
         VideoDisplaySettingsGroup.qml
         VideoGridLines.qml
+        VideoLossLabel.qml
+        VideoSourceStats.qml
         VideoStatusLabel.qml
         VideoStreamFormat.js
         VideoStreamOutput.qml
         VideoStreamSettingsGroup.qml
         VideoStreamStatsGroup.qml
+        VideoTile.qml
+        VideoTiles.qml
         VideoView.qml
     NO_PLUGIN
 )

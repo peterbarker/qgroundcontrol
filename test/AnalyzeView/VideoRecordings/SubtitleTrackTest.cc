@@ -2,7 +2,6 @@
 
 #include <QtCore/QFile>
 #include <QtCore/QRegularExpression>
-#include <QtCore/QTemporaryDir>
 #include <QtCore/QUrl>
 #include <QtCore/QVariantMap>
 #include <QtTest/QSignalSpy>
@@ -10,16 +9,6 @@
 #include "SubtitleTrack.h"
 
 namespace {
-
-QUrl writeFile(const QTemporaryDir& dir, const QString& name, const QByteArray& content)
-{
-    const QString path = dir.filePath(name);
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) || (file.write(content) != content.size())) {
-        return QUrl();
-    }
-    return QUrl::fromLocalFile(path);
-}
 
 // As SubtitleWriter writes one sample, for a 1920 × 1080 recording.
 constexpr QByteArrayView kWriterFile =
@@ -47,9 +36,7 @@ constexpr QByteArrayView kWriterFile =
 
 void SubtitleTrackTest::_testReadsWriterLayout()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QUrl source = writeFile(dir, QStringLiteral("flight.ass"), kWriterFile.toByteArray());
+    const QUrl source = QUrl::fromLocalFile(writeTempFile(QStringLiteral("flight.ass"), kWriterFile.toByteArray()));
     QVERIFY(!source.isEmpty());
 
     SubtitleTrack track;
@@ -89,19 +76,18 @@ void SubtitleTrackTest::_testReadsWriterLayout()
 
 void SubtitleTrackTest::_testStyleAlignmentWithoutPosition()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
     // The fields in another order, no resolution, and events placed by the style's alignment and margins.
-    const QUrl source = writeFile(dir, QStringLiteral("other.ass"),
-                                  "[Script Info]\n"
-                                  "[V4+ Styles]\n"
-                                  "Format: Name, Alignment, MarginL, MarginR, MarginV, Fontsize\n"
-                                  "Style: Other,1,0,0,0,10\n"
-                                  "Style: Default,2,20,30,40,18\n"
-                                  "[Events]\n"
-                                  "Format: Start, End, Text\n"
-                                  "Dialogue: 0:00:00.00,0:00:01.00,{\\b1}bottom\\hcenter\n"
-                                  "Dialogue: 0:00:00.00,0:00:01.00,{\\an9}top right\n");
+    const QUrl source = QUrl::fromLocalFile(writeTempFile(
+        QStringLiteral("other.ass"),
+        "[Script Info]\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Alignment, MarginL, MarginR, MarginV, Fontsize\n"
+        "Style: Other,1,0,0,0,10\n"
+        "Style: Default,2,20,30,40,18\n"
+        "[Events]\n"
+        "Format: Start, End, Text\n"
+        "Dialogue: 0:00:00.00,0:00:01.00,{\\b1}bottom\\hcenter\n"
+        "Dialogue: 0:00:00.00,0:00:01.00,{\\an9}top right\n"));
     QVERIFY(!source.isEmpty());
 
     SubtitleTrack track;
@@ -113,8 +99,7 @@ void SubtitleTrackTest::_testStyleAlignmentWithoutPosition()
     const QVariantList events = track.events();
     QCOMPARE(events.size(), 2);
     const QVariantMap bottom = events.at(0).toMap();
-    QCOMPARE(bottom.value(QStringLiteral("text")).toString(),
-             QStringLiteral("bottom") + QChar(QChar::Nbsp) + QStringLiteral("center"));
+    QCOMPARE(bottom.value(QStringLiteral("text")).toString(), QStringLiteral("bottom") + QChar(QChar::Nbsp) + QStringLiteral("center"));
     QCOMPARE(bottom.value(QStringLiteral("alignment")).toInt(), 2);
     QCOMPARE(bottom.value(QStringLiteral("x")).toDouble(), 192.0);
     QCOMPARE(bottom.value(QStringLiteral("y")).toDouble(), 248.0);
@@ -126,9 +111,7 @@ void SubtitleTrackTest::_testStyleAlignmentWithoutPosition()
 
 void SubtitleTrackTest::_testSourceChanges()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QUrl source = writeFile(dir, QStringLiteral("flight.ass"), kWriterFile.toByteArray());
+    const QUrl source = QUrl::fromLocalFile(writeTempFile(QStringLiteral("flight.ass"), kWriterFile.toByteArray()));
 
     SubtitleTrack track;
     track.setPosition(1500);
@@ -141,9 +124,81 @@ void SubtitleTrackTest::_testSourceChanges()
     QCOMPARE(eventsSpy.count(), 1);
 
     expectLogMessage("AnalyzeView.SubtitleTrack", QtWarningMsg, QRegularExpression(QStringLiteral("Unable to read")));
-    track.setSource(QUrl::fromLocalFile(dir.filePath(QStringLiteral("missing.ass"))));
+    track.setSource(QUrl::fromLocalFile(tempFilePath(QStringLiteral("missing.ass"))));
     verifyExpectedLogMessage();
     QVERIFY(track.events().isEmpty());
 }
 
-UT_REGISTER_TEST(SubtitleTrackTest, TestLabel::Unit, TestLabel::AnalyzeView)
+void SubtitleTrackTest::_testSourceReplacesShownEvents()
+{
+    const auto oneEvent = [](const char* text) { return QByteArray("[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:10.00,") + text + "\n"; };
+    const QUrl first = QUrl::fromLocalFile(writeTempFile(QStringLiteral("first.ass"), oneEvent("first")));
+    const QUrl second = QUrl::fromLocalFile(writeTempFile(QStringLiteral("second.ass"), oneEvent("second")));
+
+    SubtitleTrack track;
+    track.setPosition(1000);
+    track.setSource(first);
+    QCOMPARE(track.events().size(), 1);
+
+    // The other file's event has the same index and is shown at the same position.
+    QSignalSpy eventsSpy(&track, &SubtitleTrack::eventsChanged);
+    track.setSource(second);
+    QCOMPARE(eventsSpy.count(), 1);
+    QCOMPARE(track.events().size(), 1);
+    QCOMPARE(track.events().at(0).toMap().value(QStringLiteral("text")).toString(), QStringLiteral("second"));
+}
+
+void SubtitleTrackTest::_testImplausibleValues_data()
+{
+    QTest::addColumn<QByteArray>("content");
+    QTest::addColumn<int>("playResX");
+    QTest::addColumn<int>("playResY");
+    QTest::addColumn<double>("fontSize");
+
+    QTest::newRow("resolution too small to derive the other") << QByteArray("[Script Info]\nPlayResX: 1\n") << 1 << 1 << 20.0;
+    QTest::newRow("resolution out of range") << QByteArray("[Script Info]\nPlayResX: 2000000000\nPlayResY: -5\n") << 384 << 288 << 20.0;
+    QTest::newRow("style ahead of its format") << QByteArray("[V4+ Styles]\nStyle: Default,Monospace,36\nFormat: Name, Fontname, Fontsize\n") << 384 << 288 << 20.0;
+    QTest::newRow("font size out of range") << QByteArray("[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Monospace,-3\n") << 384 << 288 << 20.0;
+    // Fields that sum to a time after the start, and an hour count that overflows.
+    QTest::newRow("times out of range") << QByteArray(
+                                               "[Events]\nFormat: Start, End, Text\n"
+                                               "Dialogue: 0:00:00.00,1:-30:00.00,negative minutes\n"
+                                               "Dialogue: 0:00:00.00,9999999999999:00:00.00,hours\n")
+                                        << 384 << 288 << 20.0;
+}
+
+void SubtitleTrackTest::_testImplausibleValues()
+{
+    QFETCH(QByteArray, content);
+    QFETCH(int, playResX);
+    QFETCH(int, playResY);
+    QFETCH(double, fontSize);
+
+    const QUrl source = QUrl::fromLocalFile(writeTempFile(QStringLiteral("odd.ass"), content));
+    QVERIFY(!source.isEmpty());
+
+    SubtitleTrack track;
+    track.setPosition(500);
+    track.setSource(source);
+    QCOMPARE(track.playResX(), playResX);
+    QCOMPARE(track.playResY(), playResY);
+    QCOMPARE(track.fontSize(), fontSize);
+    QVERIFY(track.events().isEmpty());
+}
+
+void SubtitleTrackTest::_testOversizedFileIsNotRead()
+{
+    const QUrl source = QUrl::fromLocalFile(writeTempFile(QStringLiteral("huge.ass"), kWriterFile.toByteArray()));
+    QVERIFY(!source.isEmpty());
+    // Extended without writing the bytes.
+    QVERIFY(QFile::resize(source.toLocalFile(), SubtitleTrack::kMaxFileBytes + 1));
+
+    SubtitleTrack track;
+    track.setPosition(1500);
+    expectLogMessage("AnalyzeView.SubtitleTrack", QtWarningMsg, QRegularExpression(QStringLiteral("Not reading")));
+    track.setSource(source);
+    verifyExpectedLogMessage();
+    QVERIFY(track.events().isEmpty());
+}
+
+UT_REGISTER_TEST_LIGHTWEIGHT(SubtitleTrackTest)

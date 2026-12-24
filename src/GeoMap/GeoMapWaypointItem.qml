@@ -18,12 +18,16 @@ import QGroundControl.GeoMap
 import "GeoMapAltitude.js" as GeoMapAltitude
 
 /// Simple-mission waypoint marker for the GeoMap: a colored dot that
-/// crossfades into a 3D sphere, with an always-visible sequence-number label.
+/// crossfades into a 3D sphere, with an always-visible label: the sequence
+/// number, or the first letter of the item's abbreviation when it has one.
 /// Marker color matches the existing 2D FlyView convention (MissionItemIndexLabel):
 /// current item highlighted, everything else a plain indicator color.
 /// Renders nothing for complex mission items, the home item, or items with
 /// no real coordinate (e.g. RTL, which flies to home dynamically rather than
-/// a mission-encoded lat/lon) — see visible.
+/// a mission-encoded lat/lon) — see visible. A takeoff without a coordinate
+/// of its own (ArduCopter climbs over the launch position) stands there.
+/// A loiter item of a vehicle that circles it also shows the circle, with a
+/// radius handle and clickable direction arrows while draggable.
 GeoMapItem {
     id: root
 
@@ -35,17 +39,22 @@ GeoMapItem {
     property real size: ScreenTools.defaultFontPixelHeight * 1.5
     property bool collapsed: false  ///< Drawn by another marker of its overlap group (see GeoMapMissionItems)
     property bool grouped: false    ///< Stands for an overlap group: shows a "…" badge
-    property bool draggable: false  ///< The marker can be dragged to move its item; the map is not panned meanwhile
+    property bool draggable: false  ///< Dragging the marker or its loiter radius edits the item, not the map view
     property bool pickable: true    ///< The marker takes clicks and drags; false lets them through to the map
 
-    readonly property bool hasMarker: item ? item.isSimpleItem && item.specifiesCoordinate : false
+    readonly property bool atLaunchPosition: item ? item.isTakeoffItem && !item.specifiesCoordinate : false
+    readonly property bool hasMarker: !!item && item.isSimpleItem
+                                      && (item.specifiesCoordinate || (atLaunchPosition && _position.isValid))
     readonly property real smallIndicatorSize: size * 0.75
+
+    readonly property var _position: !item ? QtPositioning.coordinate()
+                                           : (atLaunchPosition ? item.launchCoordinate : item.coordinate)
 
     // terrainHeightAt does not notify, so _terrainRev re-evaluates the fallback as terrain tiles arrive.
     property int _terrainRev: 0
     readonly property real _pendingTerrainHeight: {
         root._terrainRev
-        return item && isNaN(item.amslEntryAlt) && surfaceModel ? surfaceModel.terrainHeightAt(item.coordinate) : NaN
+        return item && isNaN(item.amslEntryAlt) && surfaceModel ? surfaceModel.terrainHeightAt(root._position) : NaN
     }
     // item.amslEntryAlt is AMSL per QGC's own terrain-query pipeline, which
     // can disagree with GeoMap's own DEM tiles; bias-corrected the same way
@@ -62,8 +71,7 @@ GeoMapItem {
         && (item.altitudeFrame === QGroundControl.AltitudeFrameTerrain
             || item.altitudeFrame === QGroundControl.AltitudeFrameCalcAboveTerrain)
 
-    // Matches MissionItemIndicator.qml's _isCurrentItem exactly: current item
-    // (or a complex item with a current child) is highlighted
+    // The current item (or a complex item with a current child) is highlighted
     readonly property bool _isCurrentItem: item ? (item.isCurrentItem || item.hasCurrentChildItem) : false
 
     // Matches MissionItemIndexLabel.qml's existing convention: current item
@@ -99,9 +107,7 @@ GeoMapItem {
     height: size
     anchorPoint: Qt.point(width / 2, height / 2)
     altitudeMode: GeoMapItem.Absolute
-    coordinate: item ? QtPositioning.coordinate(item.coordinate.latitude,
-                                                item.coordinate.longitude,
-                                                _amsl + homeTerrainBias)
+    coordinate: item ? QtPositioning.coordinate(_position.latitude, _position.longitude, _amsl + homeTerrainBias)
                      : QtPositioning.coordinate()
     visible: hasMarker && !collapsed
 
@@ -129,6 +135,63 @@ GeoMapItem {
 
     QGCPalette { id: qgcPal; colorGroupEnabled: root.enabled }
 
+    Loader {
+        // Next to the marker instead of in it: the circle stays while another marker of an overlap group draws this one
+        parent: root.parent
+        z: -1
+        active: root.hasMarker && !!root.item.showLoiterRadius
+        sourceComponent: loiterCircleComponent
+    }
+
+    Component {
+        id: loiterCircleComponent
+
+        GeoMapLoiterCircle {
+            objectName: "geoMapWaypointLoiterCircle"
+            scene: root.scene
+            surfaceModel: root.surfaceModel
+            center: root.coordinate
+            // The item holds the direction as the sign of its radius
+            radius: isNaN(root.item.loiterRadius) ? 0 : Math.abs(root.item.loiterRadius)
+            clockwise: !(root.item.loiterRadius < 0)
+            interactive: root.draggable
+            borderColor: root.item.terrainCollision ? "red" : QGroundControl.globalPalette.mapMissionTrajectory
+
+            onRadiusEdited: (radius) => root.item.loiterRadius = clockwise ? radius : -radius
+            onClockwiseEdited: (clockwise) => root.item.loiterRadius = clockwise ? radius : -radius
+        }
+    }
+
+    // Which way the gimbal points here in the mission: a quarter circle around its yaw, behind the marker. It stays
+    // in screen space in 3D too, where the direction is exact for a top-down camera and approximate under tilt.
+    Canvas {
+        readonly property real _radius: ScreenTools.defaultFontPixelHeight
+        // The gimbal yaw is relative to the vehicle's
+        readonly property real _bearing: root.item ? root.item.missionVehicleYaw + root.item.missionGimbalYaw : NaN
+
+        objectName: "geoMapWaypointGimbalYaw"
+        anchors.centerIn: parent
+        width: _radius * 2
+        height: width
+        // Camera heading rotates map north on screen; the indicator follows
+        rotation: isNaN(_bearing) ? 0 : _bearing + (root._camera ? root._camera.heading : 0)
+        opacity: 0.75
+        visible: !root.grouped && !isNaN(_bearing)
+
+        onPaint: {
+            const context = getContext("2d")
+            context.clearRect(0, 0, width, height)
+            context.beginPath()
+            context.moveTo(_radius, _radius)
+            // 45 degrees to either side of straight up, which the rotation turns to the bearing
+            context.arc(_radius, _radius, _radius, -0.75 * Math.PI, -0.25 * Math.PI)
+            context.closePath()
+            context.fillStyle = "white"
+            context.fill()
+        }
+        on_RadiusChanged: requestPaint()
+    }
+
     Rectangle {
         anchors.centerIn: parent
         width: root._indicatorSize
@@ -138,7 +201,7 @@ GeoMapItem {
         opacity: root.contentOpacity2D
     }
 
-    // Matches MissionItemIndicator.qml's "extra circle to indicate selection"
+    // Extra circle to indicate selection
     Rectangle {
         anchors.centerIn: parent
         width: root._indicatorSize * 1.4
@@ -152,8 +215,15 @@ GeoMapItem {
     }
 
     QGCLabel {
+        objectName: "geoMapWaypointMarkerLabel"
         anchors.centerIn: parent
-        text: root.item ? root.item.sequenceNumber : ""
+        // The first letter of an abbreviation ("T" for takeoff) replaces the number
+        text: {
+            if (!root.item) {
+                return ""
+            }
+            return root.item.abbreviation !== "" ? root.item.abbreviation.charAt(0) : root.item.sequenceNumber
+        }
         color: "white"
         font.bold: true
     }

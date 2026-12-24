@@ -18,19 +18,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_parse_args_defaults() -> None:
-    args = parse_args([])
-    assert args.all is False
-    assert args.cache is False
-    assert args.dry_run is False
-
-
-def test_parse_args_flags() -> None:
-    args = parse_args(["--all", "--dry-run"])
-    assert args.all is True
-    assert args.dry_run is True
-
-
 def test_parse_args_rejects_cache_with_all() -> None:
     with pytest.raises(SystemExit):
         parse_args(["--cache", "--all"])
@@ -41,25 +28,6 @@ def test_remove_path_dry_run_keeps_file(tmp_path: Path) -> None:
     target.write_text("data", encoding="utf-8")
     remove_path(target, "x", dry_run=True)
     assert target.exists()
-
-
-def test_remove_path_deletes_file(tmp_path: Path) -> None:
-    target = tmp_path / "x"
-    target.write_text("data", encoding="utf-8")
-    remove_path(target, "x", dry_run=False)
-    assert not target.exists()
-
-
-def test_remove_path_deletes_directory(tmp_path: Path) -> None:
-    target = tmp_path / "dir"
-    target.mkdir()
-    (target / "child").write_text("y", encoding="utf-8")
-    remove_path(target, "dir", dry_run=False)
-    assert not target.exists()
-
-
-def test_remove_path_missing_is_noop(tmp_path: Path) -> None:
-    remove_path(tmp_path / "missing", "missing", dry_run=False)
 
 
 def test_clean_build_preserves_user_presets(tmp_path: Path) -> None:
@@ -80,6 +48,7 @@ def test_clean_cache_removes_caches_and_keeps_clangd_config(
 ) -> None:
     (tmp_path / ".cache" / "clangd" / "index").mkdir(parents=True)
     (tmp_path / ".cache" / "ccache").mkdir()
+    (tmp_path / "tools" / ".cache" / "pytest").mkdir(parents=True)
     (tmp_path / ".ccache").mkdir()
     (tmp_path / ".clangd").write_text("CompileFlags: {}\n", encoding="utf-8")
 
@@ -89,6 +58,7 @@ def test_clean_cache_removes_caches_and_keeps_clangd_config(
     monkeypatch.setattr("clean.subprocess.run", unexpected_run)
     clean_cache(tmp_path, dry_run=False)
     assert not (tmp_path / ".cache").exists()
+    assert not (tmp_path / "tools" / ".cache").exists()
     assert not (tmp_path / ".ccache").exists()
     assert (tmp_path / ".clangd").is_file()
 

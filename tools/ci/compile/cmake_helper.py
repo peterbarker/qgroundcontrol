@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
-"""CMake build and configure helpers for CI.
+"""Run CI's CMake configure, build, and CTest steps and write their job-summary sections.
+The `ctest` command reruns failed tests once and reports the tests that passed on retry.
 
 Subcommands:
     build       Run cmake --build with CI-friendly output and timing, teeing it to a log, then
                 write the job summary's Build section: result, duration, toolchain, compiler and
                 moc cache hit rates, the slowest build steps and, after a failure, the failed
-                targets and first errors, which also become error annotations
+                targets and first errors, which also become error annotations. With
+                --annotate-warnings, compiler warnings on lines that the pull request changed
+                become warning annotations
     configure   Run the shared configure library with CI defaults, teeing CMake's output to the
                 build directory, then write the job summary's Configure section: result,
                 duration, preset, generator, configure-check reuse and, after a failure, the
                 first CMake error, which also becomes an error annotation
-    ctest       Run CTest with standardized arguments and timing
+    ctest       Run CTest with standardized arguments and timing, then rerun failed tests once.
+                A test that passes the second time no longer fails the step: the JUnit report
+                records its first attempt in a <flakyFailure> element and the test becomes a
+                warning annotation. Failures with a sanitizer report are final
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import re
 import secrets
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, replace
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -36,7 +41,6 @@ from common.cmake import read_cache_dict
 from common.file_traversal import find_repo_root
 from common.format import format_count, format_duration, format_ratio
 from common.gh_actions import (
-    append_github_env,
     env_default,
     env_flag,
     gh_error,
@@ -44,6 +48,7 @@ from common.gh_actions import (
     write_github_output,
     write_step_summary,
 )
+from common.git import pull_request_changes
 from common.markdown import (
     code_block,
     code_span,
@@ -60,12 +65,14 @@ from qgc_tools.build_errors import (
     BuildFailure,
     Diagnostic,
     cmake_errors,
+    compiler_warnings,
     parse_build_failure,
     repo_path,
 )
 from qgc_tools.build_profile import parse_ninja_log, snapshot_summary, write_snapshot
 from qgc_tools.cmake_configure import CMakeConfig, configure
-from qgc_tools.compiler_cache import ccache_facts, ccache_stats, sccache_facts, sccache_stats
+from qgc_tools.compiler_cache import ccache_facts, ccache_stats
+from qgc_tools.configure_inputs import planned_check_result_cache_args
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -73,17 +80,30 @@ if TYPE_CHECKING:
 BUILD_LOG = "build-output.log"
 CONFIGURE_LOG = "cmake-configure.log"
 CONFIGURE_TAIL_LINES = 40
+# CMake repeats a failed clone at once, which does not outlast a short outage.
+DOWNLOAD_RETRY_DELAYS = (30, 90)
+DOWNLOAD_FAILURE = re.compile(
+    r"Failed to clone repository|error: downloading '|Each download failed!"
+)
+# GitHub shows at most this many warnings of one step.
+MAX_WARNING_ANNOTATIONS = 10
+# In four weeks of CI no flaky run had more than two failed tests; more are a broken build or runner.
+MAX_RETRIED_TESTS = 5
+# A sanitizer finding stays a failure even if the test would pass the next time.
+SANITIZER_REPORT = re.compile(r"(?:ERROR|WARNING|SUMMARY): \w+Sanitizer\b|\bruntime error: ")
+# The element Maven Surefire writes for a failed attempt of a test that then passed.
+FLAKY_FAILURE = "flakyFailure"
 REPO_ROOT = find_repo_root(Path(__file__))
 
 
 def detect_jobs(requested: str = "auto") -> int:
-    """Detect number of parallel jobs for the current platform."""
+    """Return the CTest slots to run tests in: a test that keeps a CPU busy takes two (cmake/QGCTest.cmake)."""
     if requested != "auto":
         if not re.match(r"^[1-9]\d*$", requested):
             raise ValueError(f"Invalid parallel job count: {requested}")
         return int(requested)
 
-    return os.cpu_count() or 2
+    return 2 * (os.cpu_count() or 2)
 
 
 def multi_config_build_type() -> str:
@@ -105,6 +125,7 @@ class BuildRun:
     # Compiler-cache statistics before the build, so the summary shows only this build's share.
     cache_baseline: dict[str, Any] | None = None
     failure: BuildFailure | None = None
+    warnings: list[Diagnostic] = field(default_factory=list)
 
 
 def cmd_build(args: argparse.Namespace) -> int:
@@ -131,17 +152,9 @@ def _build(args: argparse.Namespace, run: BuildRun) -> int:
     if build_type := args.build_type or multi_config_build_type():
         cmd += ["--config", build_type]
     if args.parallel:
-        if args.parallel_jobs:
-            if not re.match(r"^[1-9]\d*$", args.parallel_jobs):
-                gh_error(f"parallel-jobs must be a positive integer, got '{args.parallel_jobs}'")
-                return 1
-            cmd += ["--parallel", args.parallel_jobs]
-        else:
-            cmd.append("--parallel")
+        cmd.append("--parallel")
 
     output_file = args.output_file or os.path.join(os.environ.get("RUNNER_TEMP", "."), BUILD_LOG)
-    if args.reviewdog:
-        append_github_env({"REVIEWDOG_LOG": output_file})
 
     print(f"Running: {' '.join(cmd)}", flush=True)
     previous = None
@@ -149,7 +162,7 @@ def _build(args: argparse.Namespace, run: BuildRun) -> int:
         previous = parse_ninja_log(Path(".ninja_log")) if Path(".ninja_log").exists() else []
     except (OSError, ValueError) as error:
         gh_warning(f"Cannot read previous Ninja timings: {error}")
-    run.cache_baseline = _compiler_cache_stats()
+    run.cache_baseline = ccache_stats()
     start = time.monotonic()
 
     exit_code = run_tee(cmd, output_file)
@@ -169,6 +182,8 @@ def _build(args: argparse.Namespace, run: BuildRun) -> int:
             gh_warning(f"Cannot write Ninja build timings: {error}")
 
     write_github_output({"build_success": str(exit_code == 0).lower()})
+    if args.annotate_warnings:
+        run.warnings = report_changed_line_warnings(Path(output_file))
     if exit_code == 0:
         print(f"Build completed in {duration}s", flush=True)
     else:
@@ -212,6 +227,38 @@ def report_build_failure(log: Path, seconds: int) -> BuildFailure:
     return failure
 
 
+def report_changed_line_warnings(log: Path) -> list[Diagnostic]:
+    """Annotate the build's warnings on lines the pull request changed; return them for the summary."""
+    if not os.environ.get("PR_HEAD_SHA"):
+        return []
+    warnings = [
+        replace(warning, file=file)
+        for warning in compiler_warnings(_read_log(log))
+        if (file := repo_path(warning.file, bases=(Path.cwd(), REPO_ROOT), repo_root=REPO_ROOT))
+    ]
+    changes = pull_request_changes({warning.file for warning in warnings}, cwd=REPO_ROOT)
+    if changes is None:
+        gh_warning("Cannot find the pull request's changed lines; its warnings are not annotated")
+        return []
+
+    def on_changed_line(warning: Diagnostic) -> bool:
+        if warning.file not in changes:
+            return False
+        ranges = changes[warning.file]
+        return ranges is None or any(first <= (warning.line or 0) <= last for first, last in ranges)
+
+    found = [warning for warning in warnings if on_changed_line(warning)]
+    for warning in found[:MAX_WARNING_ANNOTATIONS]:
+        gh_warning(
+            warning.message,
+            title=warning.title,
+            file=warning.file,
+            line=warning.line,
+            col=warning.col,
+        )
+    return found
+
+
 _COMPILER_SETTING = re.compile(r'^set\(CMAKE_CXX_COMPILER_(ID|VERSION) "([^"]*)"\)', re.MULTILINE)
 SLOWEST_STEPS = 10
 
@@ -235,19 +282,11 @@ def toolchain(build_dir: Path) -> str:
     return ", ".join(part for part in parts if part)
 
 
-def _compiler_cache_stats() -> dict[str, Any] | None:
-    if os.environ.get("QGC_COMPILER_CACHE_TOOL") == "sccache":
-        return sccache_stats()
-    return ccache_stats()
-
-
 # Statistics that describe the cache rather than count events, so they are never differenced.
 CACHE_GAUGES = frozenset(
     {
-        "cache_size",
         "cache_size_kibibyte",
         "files_in_cache",
-        "max_cache_size",
         "max_cache_size_kibibyte",
         "max_files_in_cache",
         "stats_updated_timestamp",
@@ -257,7 +296,7 @@ CACHE_GAUGES = frozenset(
 
 
 def counter_delta(after: dict[str, Any], before: dict[str, Any] | None) -> dict[str, Any]:
-    """Return *after*'s counters less *before*'s, recursing into nested counts.
+    """Return *after*'s counters less *before*'s.
 
     A counter that went down was zeroed in between, so it keeps its own value.
     """
@@ -266,9 +305,7 @@ def counter_delta(after: dict[str, Any], before: dict[str, Any] | None) -> dict[
     delta: dict[str, Any] = {}
     for key, value in after.items():
         earlier = before.get(key)
-        if isinstance(value, dict) and isinstance(earlier, dict):
-            delta[key] = counter_delta(value, earlier)
-        elif (
+        if (
             key not in CACHE_GAUGES
             and type(value) is int
             and type(earlier) is int
@@ -278,20 +315,6 @@ def counter_delta(after: dict[str, Any], before: dict[str, Any] | None) -> dict[
         else:
             delta[key] = value
     return delta
-
-
-def _compiler_cache(baseline: dict[str, Any] | None) -> tuple[list[tuple[str, object]], str]:
-    if os.environ.get("QGC_COMPILER_CACHE_TOOL") == "sccache":
-        report = sccache_stats()
-        log = Path(os.environ.get("SCCACHE_ERROR_LOG", ""))
-        try:
-            tail = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-50:])
-        except OSError:
-            tail = ""
-        facts = sccache_facts(counter_delta(report, baseline)) if report else []
-        return facts, (code_block(tail) if tail.strip() else "")
-    stats = ccache_stats()
-    return (ccache_facts(counter_delta(stats, baseline)) if stats else []), ""
 
 
 def _moc_cache(build_dir: Path) -> tuple[list[tuple[str, object]], str]:
@@ -356,7 +379,10 @@ def write_build_summary(build_dir: Path, target: str, result: str, run: BuildRun
     not fail a build or skip its cache save.
     """
     try:
-        cache_facts, sccache_log = _compiler_cache(run.cache_baseline)
+        cache_stats = ccache_stats()
+        cache_facts = (
+            ccache_facts(counter_delta(cache_stats, run.cache_baseline)) if cache_stats else []
+        )
         moc_facts, moc_events = _moc_cache(build_dir)
         step_facts, timings = (
             snapshot_summary(Path(run.profile_dir), limit=SLOWEST_STEPS)
@@ -379,9 +405,16 @@ def write_build_summary(build_dir: Path, target: str, result: str, run: BuildRun
                     "Failed targets / first errors",
                     failure_details(run.failure, (build_dir, REPO_ROOT)),
                 ),
+                (
+                    "Compiler warnings on changed lines",
+                    code_block(
+                        "\n".join(f"{item.location}: {item.message}" for item in run.warnings)
+                    )
+                    if run.warnings
+                    else "",
+                ),
                 *timings,
                 ("moc cache events", moc_events),
-                ("sccache error log (last 50 lines)", sccache_log),
             ],
         )
     except Exception as error:
@@ -395,33 +428,6 @@ def stable_build_ref() -> bool:
     """Release tags and Stable* branch builds set QGC_STABLE_BUILD."""
     ref = os.environ.get("GITHUB_REF", "")
     return os.environ.get("GITHUB_REF_TYPE") == "tag" or ref.startswith("refs/heads/Stable")
-
-
-INCLUDE_PATH_VARIABLES = ("INCLUDE", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")
-PACKAGE_INVENTORIES = (
-    ("dpkg-query", "-W", "-f=${binary:Package}=${Version}\n"),
-    ("rpm", "-qa"),
-)
-HOMEBREW_CELLARS = (Path("/opt/homebrew/Cellar"), Path("/usr/local/Cellar"))
-
-
-def system_header_digest() -> str:
-    """Hash what decides which system headers configure checks find, beyond the toolchain.
-
-    Dependencies probe some headers unconditionally (SDL3's libudev.h, libarchive's sys/acl.h),
-    so a package installed after the cache plan ran must not reuse results measured without it.
-    Windows SDK and MSVC headers come from INCLUDE.
-    """
-    parts = [f"{name}={os.environ.get(name, '')}" for name in INCLUDE_PATH_VARIABLES]
-    for command in PACKAGE_INVENTORIES:
-        if shutil.which(command[0]):
-            result = subprocess.run(command, capture_output=True, text=True, check=False)
-            parts += [f"{command[0]} exit={result.returncode}", *sorted(result.stdout.splitlines())]
-            break
-    for cellar in HOMEBREW_CELLARS:
-        if cellar.is_dir():
-            parts += sorted(path.relative_to(cellar).as_posix() for path in cellar.glob("*/*"))
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
@@ -440,13 +446,10 @@ def cmd_configure(args: argparse.Namespace) -> int:
         )
     if cache_program := os.environ.get("QGC_CACHE_PROGRAM"):
         extra_args.append(f"-DQGC_CACHE_PROGRAM:FILEPATH={cache_program}")
+    if lto_cache := os.environ.get("QGC_LTO_CACHE_DIR"):
+        extra_args.append(f"-DQGC_LTO_CACHE_DIR:PATH={lto_cache}")
     # The cache action points this into the restored compiler cache (CheckResultCache.cmake).
-    if check_results := os.environ.get("QGC_CHECK_RESULT_CACHE_DIR"):
-        salt = os.environ.get("QGC_CHECK_RESULT_CACHE_SALT", "")
-        extra_args += [
-            f"-DQGC_CHECK_RESULT_CACHE_DIR:PATH={check_results}",
-            f"-DQGC_CHECK_RESULT_CACHE_SALT:STRING={salt},system={system_header_digest()}",
-        ]
+    extra_args += planned_check_result_cache_args()
 
     config = CMakeConfig(
         source_dir=REPO_ROOT,
@@ -461,7 +464,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
     write_github_output({"logs_artifact": configure_logs_artifact(args.preset)})
     start = time.monotonic()
     try:
-        exit_code = configure(config, log_file=build_dir / CONFIGURE_LOG)
+        exit_code = _configure_with_download_retries(config, build_dir / CONFIGURE_LOG)
     except Exception:
         write_configure_summary(build_dir, args.preset, "failed", None, "", None)
         raise
@@ -473,10 +476,23 @@ def cmd_configure(args: argparse.Namespace) -> int:
     else:
         print(f"Configure failed after {duration}s", flush=True)
         error = report_configure_failure(output, exit_code, build_dir)
+    saved_checks = any(match["saved"] for match in _CHECK_RESULTS.finditer(output))
+    write_github_output({"check_results_saved": str(saved_checks).lower()})
     write_configure_summary(
         build_dir, args.preset, "passed" if exit_code == 0 else "failed", duration, output, error
     )
     return exit_code
+
+
+def _configure_with_download_retries(config: CMakeConfig, log: Path) -> int:
+    """Configure, and again after a pause when a dependency could not be downloaded."""
+    for delay in DOWNLOAD_RETRY_DELAYS:
+        exit_code = configure(config, log_file=log)
+        if exit_code == 0 or not DOWNLOAD_FAILURE.search(_read_log(log)):
+            return exit_code
+        gh_warning(f"Dependency download failed; configuring again in {delay}s")
+        time.sleep(delay)
+    return configure(config, log_file=log)
 
 
 def configure_logs_artifact(preset: str) -> str:
@@ -574,24 +590,130 @@ def _maybe_wrap_xvfb(cmd: list[str]) -> list[str]:
     return cmd
 
 
+def _read_junit(path: Path) -> ET.Element:
+    """Return the root of a JUnit report that CTest wrote.
+
+    CTest writes no DTD, so one is refused: without it there are no entities to expand.
+    """
+    data = path.read_bytes()
+    if b"<!DOCTYPE" in data:
+        raise ET.ParseError("unexpected DTD")
+    return ET.fromstring(data)
+
+
+def _failed_cases(root: ET.Element) -> dict[str, ET.Element]:
+    return {
+        case.get("name", ""): case
+        for case in root.iter("testcase")
+        if case.find("failure") is not None
+    }
+
+
+def _seconds(element: ET.Element) -> float:
+    try:
+        return float(element.get("time", "0"))
+    except ValueError:
+        return 0.0
+
+
+def merge_retry(first: ET.Element, retry: ET.Element) -> list[str]:
+    """Fold a retry run's JUnit results into the first run's; return the tests that then passed.
+
+    Each of them gets the retry's passing <testcase>, holding the failed first attempt (message,
+    time and output) in a <flakyFailure> child that JUnit readers unaware of the element skip.
+    Tests that failed again keep their first report.
+    """
+    reruns = {case.get("name", ""): case for case in retry.iter("testcase")}
+    passed = []
+    for index, case in enumerate(list(first)):
+        failure = case.find("failure")
+        rerun = reruns.get(case.get("name", ""))
+        if failure is None or rerun is None or rerun.get("status") != "run":
+            continue
+        message = failure.get("message", "")
+        flaky = ET.Element(
+            FLAKY_FAILURE, {"message": message, "type": message, "time": case.get("time", "0")}
+        )
+        ET.SubElement(flaky, "system-out").text = case.findtext("system-out") or ""
+        rerun.insert(0, flaky)
+        first[index] = rerun
+        passed.append(case.get("name", ""))
+    first.set("failures", str(len(_failed_cases(first))))
+    first.set("time", str(_seconds(first) + _seconds(retry)))
+    return passed
+
+
+def retry_failed_tests(runner: list[str], junit: Path, ctest_output: Path, exit_code: int) -> int:
+    """Rerun the tests of a failed CTest run once; return 0 when all of them then pass.
+
+    Otherwise the result is *exit_code*, the first run's. Nothing is rerun when a failure has a
+    sanitizer report, when more than MAX_RETRIED_TESTS tests failed, or when the JUnit report
+    names no failed test (CTest itself failed, or found no tests).
+    """
+    try:
+        first = _read_junit(junit)
+    except (OSError, ET.ParseError) as error:
+        print(f"Not retrying: cannot read {junit}: {error}", flush=True)
+        return exit_code
+    failed = _failed_cases(first)
+    if not failed:
+        return exit_code
+    findings = sorted(
+        name
+        for name, case in failed.items()
+        if SANITIZER_REPORT.search(case.findtext("system-out") or "")
+    )
+    if findings:
+        print(f"Not retrying: sanitizer report in {', '.join(findings)}", flush=True)
+        return exit_code
+    if len(failed) > MAX_RETRIED_TESTS:
+        print(f"Not retrying: {len(failed)} tests failed (limit {MAX_RETRIED_TESTS})", flush=True)
+        return exit_code
+
+    print(f"Retrying failed tests once: {', '.join(sorted(failed))}", flush=True)
+    retry_junit = junit.with_name(f"{junit.stem}-retry{junit.suffix}")
+    retry_output = ctest_output.with_name(f"{ctest_output.stem}-retry{ctest_output.suffix}")
+    # --rerun-failed selects what CTest itself recorded as failed, including tests it could not run.
+    cmd = [*runner, "--rerun-failed", "--output-junit", str(retry_junit)]
+    retry_exit = run_tee(_maybe_wrap_xvfb(cmd), retry_output)
+    try:
+        with ctest_output.open("a", encoding="utf-8") as output:
+            output.write(retry_output.read_text(encoding="utf-8", errors="replace"))
+        retry_output.unlink()
+        passed = merge_retry(first, _read_junit(retry_junit))
+        ET.ElementTree(first).write(junit, encoding="UTF-8", xml_declaration=True)
+        retry_junit.unlink()
+    except (OSError, ET.ParseError) as error:
+        gh_warning(f"Cannot merge the retry's results into {junit}: {error}")
+        return exit_code
+    for name in passed:
+        gh_warning(f"{name} failed, then passed on retry", title="Flaky test")
+    return 0 if retry_exit == 0 and len(passed) == len(failed) else exit_code
+
+
 def cmd_ctest(args: argparse.Namespace) -> int:
-    """Run CTest with standardized arguments and timing."""
+    """Run CTest with standardized arguments and timing, retrying failed tests once."""
     try:
         jobs = detect_jobs(args.jobs)
     except ValueError as error:
         gh_error(str(error))
         return 1
-    cmd = [
+    # CTest keeps 300 KiB of a failed test's output, by default its start. "middle" also keeps the
+    # end, where a sanitizer report is, for the JUnit report. For a passed test the default is 1 KiB,
+    # too little for the reasons of skipped functions.
+    runner = [
         "ctest",
         "--output-on-failure",
-        "--no-tests=error",
-        "--output-junit",
-        args.junit_output,
+        "--test-output-truncation",
+        "middle",
+        "--test-output-size-passed",
+        "16384",
         "--parallel",
         str(jobs),
     ]
     if build_type := args.build_type or multi_config_build_type():
-        cmd += ["-C", build_type]
+        runner += ["-C", build_type]
+    cmd = [*runner, "--no-tests=error", "--output-junit", args.junit_output]
     if args.include_labels:
         cmd += ["-L", args.include_labels]
     if args.exclude_labels:
@@ -601,6 +723,10 @@ def cmd_ctest(args: argparse.Namespace) -> int:
 
     start = time.monotonic()
     exit_code = run_tee(_maybe_wrap_xvfb(cmd), args.ctest_output)
+    if exit_code:
+        exit_code = retry_failed_tests(
+            runner, Path(args.junit_output), Path(args.ctest_output), exit_code
+        )
     duration = int(time.monotonic() - start)
     print(f"Tests completed in {duration}s", flush=True)
     return exit_code
@@ -617,9 +743,13 @@ def main(argv: list[str] | None = None) -> int:
         "--build-type", default="", help="Default: a multi-config tree's CMAKE_BUILD_TYPE"
     )
     p_build.add_argument("--parallel", action="store_true", default=env_flag("INPUT_PARALLEL"))
-    p_build.add_argument("--parallel-jobs", default=env_default("INPUT_PARALLEL_JOBS"))
     p_build.add_argument("--output-file", default=env_default("INPUT_OUTPUT_FILE"))
-    p_build.add_argument("--reviewdog", action="store_true", default=env_flag("INPUT_REVIEWDOG"))
+    p_build.add_argument(
+        "--annotate-warnings",
+        action="store_true",
+        default=env_flag("INPUT_ANNOTATE_WARNINGS"),
+        help="Annotate compiler warnings on lines the pull request changed (PR_HEAD_SHA)",
+    )
 
     p_conf = sub.add_parser("configure")
     p_conf.add_argument("--build-dir", default=env_default("INPUT_BUILD_DIR", "build"))
@@ -642,7 +772,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ctest.add_argument(
         "--jobs",
         default=env_default("INPUT_PARALLEL", "auto"),
-        help="Parallel CTest jobs, or 'auto' for one per CPU",
+        help="CTest slots, or 'auto' for two per CPU",
     )
     p_ctest.add_argument("--include-labels", default=env_default("INPUT_INCLUDE_LABELS"))
     p_ctest.add_argument("--exclude-labels", default=env_default("INPUT_EXCLUDE_LABELS"))

@@ -5,7 +5,7 @@ if(NOT QGC_MODULE_DIR)
     message(FATAL_ERROR "QGC_MODULE_DIR is required")
 endif()
 list(APPEND CMAKE_MODULE_PATH "${QGC_MODULE_DIR}")
-include("${QGC_MODULE_DIR}/GStreamer/tests/_assert.cmake")
+include("${QGC_MODULE_DIR}/tests/_assert.cmake")
 
 # Stand-in for the build-config.json that BuildConfig.cmake loads from the top-level source dir.
 # QGC_TEST_PLUGINS: comma-separated plugin allowlist, default coreelements.
@@ -17,9 +17,8 @@ string(REPLACE "," "\", \"" _qgc_test_plugins_json "${QGC_TEST_PLUGINS}")
 file(READ "${QGC_MODULE_DIR}/../.github/build-config.json" _qgc_test_real_config)
 string(JSON _qgc_test_policy_json GET "${_qgc_test_real_config}" gstreamer_plugin_policy)
 string(
-    CONCAT QGC_BUILD_CONFIG_CONTENT "{\"gstreamer\": {\"version\": {\"minimum\": \"1.20.0\", \"bundled_minimum\": "
-           "\"1.20.0\", \"android\": \"1.20.0\", \"macos\": \"1.22.0\"}, \"plugins\": {\"common\": "
-           "[\"${_qgc_test_plugins_json}\"]}}, \"gstreamer_plugin_policy\": ${_qgc_test_policy_json}}"
+    CONCAT QGC_BUILD_CONFIG_CONTENT "{\"gstreamer\": {\"version\": {\"minimum\": \"1.20.0\", \"sdk\": \"1.22.0\"}, "
+           "\"plugins\": {\"common\": [\"${_qgc_test_plugins_json}\"]}}, " "\"gstreamer_plugin_policy\": ${_qgc_test_policy_json}}"
 )
 # The fake SDK's libraries are empty files, so feature probes must compile without linking.
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
@@ -56,7 +55,7 @@ set(_qgc_pkg_config_libdir_before "$ENV{PKG_CONFIG_LIBDIR}")
 include(GStreamer/Orchestrator)
 
 # EXPECT_PROBE_ROOT: probe the optional gstreamer-qgcprobe-1.0 library before the pkg-config environment is restored, as
-# HwBuffers/CMakeLists.txt probes gst-d3d11 or gst-vulkan, and check that it and the core resolved to that SDK.
+# HwBuffers/CMakeLists.txt probes gst-d3d11 or gst-d3d12, and check that it and the core resolved to that SDK.
 if(EXPECT_PROBE_ROOT)
     qgc_gst_probe_library(
         QGCProbe
@@ -68,21 +67,28 @@ if(EXPECT_PROBE_ROOT)
         LIB_VAR QGC_GST_TEST_PROBE_LIB
     )
     qgc_test_assert_streq("core version" "${EXPECT_VERSION}" "${GStreamer_VERSION}")
-    qgc_test_assert_property(
-        "core include dirs" PkgConfig::PC_GStreamer_Core INTERFACE_INCLUDE_DIRECTORIES
-        "${EXPECT_PROBE_ROOT}/include/gstreamer-1.0"
-    )
+    qgc_test_assert_property("core include dirs" PkgConfig::PC_GStreamer_Core INTERFACE_INCLUDE_DIRECTORIES "${EXPECT_PROBE_ROOT}/include/gstreamer-1.0")
     qgc_test_assert_streq("probe found" TRUE "${QGCProbe_FOUND}")
     qgc_test_assert_streq("probe include dirs" "${EXPECT_PROBE_ROOT}/include/gstreamer-1.0" "${QGCProbe_INCLUDE_DIRS}")
     qgc_test_assert_streq("probe library" "${EXPECT_PROBE_ROOT}/lib/libgstqgcprobe-1.0.so" "${QGCProbe_LIBRARIES}")
 endif()
 
+# EXPECT_PROBE_REASON: the optional library is one the SDK lacks, so the probe finds none and says this.
+if(EXPECT_PROBE_REASON)
+    qgc_gst_probe_library(
+        QGCProbe
+        HAS_VAR QGC_GST_HAS_TEST_PROBE
+        HEADER gst/qgcprobe.h
+        SYMBOL qgc_probe
+        PC_MODULE gstreamer-qgcprobe-1.0
+    )
+    qgc_test_assert_streq("probe found" FALSE "${QGCProbe_FOUND}")
+    qgc_test_assert_streq("probe reason" "${EXPECT_PROBE_REASON}" "${QGCProbe_REASON}")
+endif()
+
 # Discovery state stays out of the cache and the global search paths; the derived pkg-config flags
 # remain visible to the rest of the GStreamer directory and the environment is restored afterwards.
-if(NOT DEFINED EXPECT_CACHED_PKG_CONFIG_ARGN)
-    set(EXPECT_CACHED_PKG_CONFIG_ARGN "")
-endif()
-qgc_test_assert_streq("cached PKG_CONFIG_ARGN" "${EXPECT_CACHED_PKG_CONFIG_ARGN}" "$CACHE{PKG_CONFIG_ARGN}")
+qgc_test_assert_streq("cached PKG_CONFIG_ARGN" "" "$CACHE{PKG_CONFIG_ARGN}")
 if(QGC_TEST_ANDROID_ABI)
     qgc_test_assert_in_list("derived pkg-config flags" --static PKG_CONFIG_ARGN)
 endif()
@@ -120,27 +126,17 @@ endif()
 set(_qgc_state "")
 foreach(_target IN LISTS _qgc_state_targets)
     qgc_test_assert_target("${_target} exists" ${_target})
-    foreach(
-        _property IN ITEMS INTERFACE_INCLUDE_DIRECTORIES INTERFACE_LINK_LIBRARIES INTERFACE_COMPILE_DEFINITIONS
-                           INTERFACE_COMPILE_OPTIONS INTERFACE_LINK_OPTIONS
-    )
+    foreach(_property IN ITEMS INTERFACE_INCLUDE_DIRECTORIES INTERFACE_LINK_LIBRARIES INTERFACE_COMPILE_DEFINITIONS INTERFACE_COMPILE_OPTIONS INTERFACE_LINK_OPTIONS)
         get_target_property(_value ${_target} ${_property})
         string(APPEND _qgc_state "${_target}.${_property}=${_value}\n")
     endforeach()
 endforeach()
-foreach(
-    _var IN
-    ITEMS
-        GStreamer_VERSION
-        GStreamer_ROOT_DIR
-        GSTREAMER_LIB_PATH
-        GSTREAMER_PLUGIN_PATH
-        GSTREAMER_INCLUDE_PATH
-        GSTREAMER_SELECTED_COMPONENTS
-        GSTREAMER_PLUGINS
-        QGC_GST_HAS_DMABUF
-)
+foreach(_var IN ITEMS GStreamer_VERSION GStreamer_ROOT_DIR GSTREAMER_SELECTED_COMPONENTS GSTREAMER_PLUGINS QGC_GST_HAS_DMABUF)
     string(APPEND _qgc_state "${_var}=${${_var}}\n")
+endforeach()
+foreach(_key IN ITEMS LIB_PATH PLUGIN_PATH INCLUDE_PATH)
+    qgc_gst_layout_get(${_key} _qgc_value)
+    string(APPEND _qgc_state "${_key}=${_qgc_value}\n")
 endforeach()
 foreach(_var IN ITEMS QGC_GST_RESOLVED_ROOT QGC_GST_RESOLVED_VERSION QGC_GST_RESOLVED_AUTO)
     string(APPEND _qgc_state "${_var}=$CACHE{${_var}}\n")
@@ -165,18 +161,10 @@ if(QGC_TEST_INSTALL_REQUIRED_PLUGINS)
     string(REPLACE "," ";" _qgc_required_plugins "${QGC_TEST_INSTALL_REQUIRED_PLUGINS}")
     qgc_gst_install_platform_sdk(QGCFake REQUIRED_PLUGINS ${_qgc_required_plugins})
 endif()
-# QGC_TEST_INSTALL_MACOS_FRAMEWORK: install this GStreamer.framework into a QGCFake.app bundle.
-# QGC_TEST_INSTALL_MACOS_FLAT: install the SDK's .dylib files into a QGCFake.app bundle.
-if(QGC_TEST_INSTALL_MACOS_FRAMEWORK)
-    qgc_gst_layout_set(FRAMEWORK_BUNDLE "${QGC_TEST_INSTALL_MACOS_FRAMEWORK}")
+# QGC_TEST_INSTALL_MACOS: install the SDK's .dylib files into a QGCFake.app bundle.
+if(QGC_TEST_INSTALL_MACOS)
     qgc_gst_install_macos_sdk(QGCFake _qgc_plugin_dest)
-    qgc_test_assert_streq(
-        "framework plugin dir" "QGCFake.app/Contents/Frameworks/GStreamer.framework/Versions/1.0/lib/gstreamer-1.0"
-        "${_qgc_plugin_dest}"
-    )
-elseif(QGC_TEST_INSTALL_MACOS_FLAT)
-    qgc_gst_install_macos_sdk(QGCFake _qgc_plugin_dest)
-    qgc_test_assert_streq("flat plugin dir" "QGCFake.app/Contents/lib/gstreamer-1.0" "${_qgc_plugin_dest}")
+    qgc_test_assert_streq("plugin dir" "QGCFake.app/Contents/lib/gstreamer-1.0" "${_qgc_plugin_dest}")
 endif()
 
 if(NOT DEFINED EXPECT_ROOT)
@@ -184,27 +172,18 @@ if(NOT DEFINED EXPECT_ROOT)
 endif()
 
 qgc_test_assert_streq("version" "${EXPECT_VERSION}" "${GStreamer_VERSION}")
-qgc_test_assert_property(
-    "core include dirs" PkgConfig::PC_GStreamer_Core INTERFACE_INCLUDE_DIRECTORIES
-    "${EXPECT_ROOT}/include/gstreamer-1.0"
-)
-qgc_test_assert_property(
-    "video include dirs" PkgConfig::PC_GStreamer_Video INTERFACE_INCLUDE_DIRECTORIES
-    "${EXPECT_ROOT}/include/gstreamer-1.0"
-)
+qgc_test_assert_property("core include dirs" PkgConfig::PC_GStreamer_Core INTERFACE_INCLUDE_DIRECTORIES "${EXPECT_ROOT}/include/gstreamer-1.0")
+qgc_test_assert_property("video include dirs" PkgConfig::PC_GStreamer_Video INTERFACE_INCLUDE_DIRECTORIES "${EXPECT_ROOT}/include/gstreamer-1.0")
 get_target_property(_qgc_core_libs GStreamer::GStreamer INTERFACE_LINK_LIBRARIES)
 qgc_test_assert_in_list("core links video" GStreamer::Video _qgc_core_libs)
-qgc_test_assert_property(
-    "core libraries" PkgConfig::PC_GStreamer_Core INTERFACE_LINK_LIBRARIES "${EXPECT_ROOT}/lib/libgstreamer-1.0.so"
-)
-qgc_test_assert_property(
-    "video libraries" PkgConfig::PC_GStreamer_Video INTERFACE_LINK_LIBRARIES "${EXPECT_ROOT}/lib/libgstvideo-1.0.so"
-)
+qgc_test_assert_property("core libraries" PkgConfig::PC_GStreamer_Core INTERFACE_LINK_LIBRARIES "${EXPECT_ROOT}/lib/libgstreamer-1.0.so")
+qgc_test_assert_property("video libraries" PkgConfig::PC_GStreamer_Video INTERFACE_LINK_LIBRARIES "${EXPECT_ROOT}/lib/libgstvideo-1.0.so")
 # Desktop layouts load plugins at runtime, so no plugin target is created.
 if(TARGET GStreamer::plugin_coreelements)
     message(FATAL_ERROR "ASSERT [shared plugins]: GStreamer::plugin_coreelements was created")
 endif()
-qgc_test_assert_streq("plugin dir" "${EXPECT_ROOT}/lib/gstreamer-1.0" "${GSTREAMER_PLUGIN_PATH}")
+qgc_gst_layout_get(PLUGIN_PATH _qgc_plugin_path)
+qgc_test_assert_streq("plugin dir" "${EXPECT_ROOT}/lib/gstreamer-1.0" "${_qgc_plugin_path}")
 qgc_test_assert_streq("recorded version" "${EXPECT_VERSION}" "$CACHE{QGC_GST_RESOLVED_SDK_VERSION}")
 if(NOT DEFINED EXPECT_AUTO)
     set(EXPECT_AUTO FALSE)
@@ -212,8 +191,8 @@ endif()
 qgc_test_assert_streq("recorded root" "${EXPECT_ROOT}" "$CACHE{QGC_GST_RESOLVED_ROOT}")
 qgc_test_assert_streq("recorded auto-downloaded" "${EXPECT_AUTO}" "$CACHE{QGC_GST_RESOLVED_AUTO}")
 
-# The fake SDK ships the DMABuf and orientation-meta headers only when EXPECT_PROBES is set,
-# so a stale try-compile result shows up as a mismatch here.
+# The fake SDK ships the DMABuf header only when EXPECT_PROBES is set, so a stale try-compile result shows up as a
+# mismatch here.
 if(EXPECT_PROBES)
     set(_qgc_expected_probe TRUE)
 else()
@@ -225,10 +204,3 @@ else()
     set(_qgc_dmabuf FALSE)
 endif()
 qgc_test_assert_streq("DMABuf probe" "${_qgc_expected_probe}" "${_qgc_dmabuf}")
-get_target_property(_qgc_core_defs GStreamer::GStreamer INTERFACE_COMPILE_DEFINITIONS)
-if("QGC_HAS_GST_VIDEO_ORIENTATION_META=1" IN_LIST _qgc_core_defs)
-    set(_qgc_orientation TRUE)
-else()
-    set(_qgc_orientation FALSE)
-endif()
-qgc_test_assert_streq("orientation-meta probe" "${_qgc_expected_probe}" "${_qgc_orientation}")

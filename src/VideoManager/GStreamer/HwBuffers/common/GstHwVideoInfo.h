@@ -1,12 +1,11 @@
 #pragma once
 
 #include <gst/gst.h>
-#include <gst/video/gstvideometa.h>
 #include <gst/video/video-info.h>
 
 namespace GstHw {
 
-/// Parse @p caps into @p info, handling the GStreamer 1.24+ DMA_DRM format that plain gst_video_info_from_caps cannot
+/// Parse @p caps into @p info, handling the DMA_DRM format that plain gst_video_info_from_caps cannot
 /// decode. False on parse failure or null args.
 bool dmaDrmAwareVideoInfo(GstCaps* caps, GstVideoInfo* info);
 
@@ -14,25 +13,27 @@ bool dmaDrmAwareVideoInfo(GstCaps* caps, GstVideoInfo* info);
 /// GstVideoInfo dmaDrmAwareVideoInfo() derives describes linear rows. True for any other caps.
 bool hasCpuLayout(GstCaps* caps);
 
-/// Size of @p plane, taken from the first component stored in it: plane and component indices differ in general (AV12's
-/// third plane holds component 3, the full-height alpha, not the half-height V component 2). 0 for a plane without
-/// components.
-int planeWidth(const GstVideoInfo& info, int plane);
-int planeHeight(const GstVideoInfo& info, int plane);
+/// "No modifier" (DRM_FORMAT_MOD_INVALID; <drm_fourcc.h> is Linux-only): the driver resolves a dma-buf's layout.
+inline constexpr guint64 kImplicitDrmModifier = (1ULL << 56) - 1;
 
-/// Byte offset and row stride of one plane within its buffer.
-struct PlaneLayout
+/// What decides whether a stream's dma-bufs import: its frames share it, and the DMABuf path is disabled by it.
+struct DmaBufLayout
 {
-    gsize offset = 0;
-    gint stride = 0;
+    guint64 modifier = kImplicitDrmModifier;
+    GstVideoFormat format = GST_VIDEO_FORMAT_UNKNOWN;
+    int width = 0;
+    int height = 0;
+
+    friend bool operator==(const DmaBufLayout&, const DmaBufLayout&) = default;
 };
 
-/// Layout of plane @p plane: from @p vmeta when present (decoders pad rows/planes beyond the caps layout), else @p
-/// info.
-PlaneLayout planeLayout(const GstVideoInfo& info, const GstVideoMeta* vmeta, int plane) noexcept;
+/// The layout of dma-bufs under @p caps, whose dmaDrmAwareVideoInfo() is @p info: with the modifier DMA_DRM caps carry,
+/// kImplicitDrmModifier for any others.
+DmaBufLayout dmaBufLayout(GstCaps* caps, const GstVideoInfo& info);
 
-/// Bytes of image data in one row of @p plane, i.e. the stride without its alignment padding: up to the last byte of
-/// any component stored in the plane.
-int planeRowBytes(const GstVideoInfo& info, int plane);
+/// Rows of @p plane, taken from the first component stored in it: plane and component indices differ in general (AV12's
+/// third plane holds component 3, the full-height alpha, not the half-height V component 2). 0 for a plane without
+/// components.
+int planeHeight(const GstVideoInfo& info, int plane);
 
 }  // namespace GstHw

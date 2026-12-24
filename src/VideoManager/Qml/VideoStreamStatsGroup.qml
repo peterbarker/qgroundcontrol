@@ -5,17 +5,17 @@ import QGroundControl.Controls
 
 import "VideoStreamFormat.js" as VideoStreamFormat
 
-// The health of one video stream, from its controller's stats; shown only while the stream is measured. The camera's
-// advertised values follow the measured ones when they are known.
+// The health of one video source, a stream or the USB camera, from its controller's stats; shown only while the source
+// is measured. The camera's advertised values follow the measured ones when they are known.
 QGCGroupBox {
     id: root
 
     required property VideoStreamController stream
 
-    readonly property var    _stats:        stream.stats
+    readonly property videoStreamStats _stats: stream.stats
     readonly property size   _videoSize:    stream.videoSize
     readonly property var    _info:         stream.streamInfo
-    readonly property real   _cameraFps:    _info ? _info.framerate : 0
+    readonly property real   _cameraFps:    _info ? _info.framerate : _stats.cameraFps
     readonly property real   _cameraKbps:   _info ? _info.bitrate / 1000 : 0
     readonly property size   _cameraSize:   _info ? _info.resolution : Qt.size(0, 0)
     readonly property bool   _cameraSizeDiffers: _cameraSize.width > 0 && (_cameraSize.width !== _videoSize.width
@@ -40,28 +40,35 @@ QGCGroupBox {
     }
 
     LabelledLabel {
-        label:              qsTr("URL")
+        // The USB camera's is its name.
+        label:              root.stream.role === VideoSourceRole.Camera ? qsTr("Camera") : qsTr("URL")
         labelText:          root.stream.uri
+        labelTextFormat:    Text.PlainText
         labelTextElide:     Text.ElideMiddle
         labelMaximumWidth:  ScreenTools.defaultFontPixelWidth * 40
         visible:            root.stream.uri !== ""
     }
 
     LabelledLabel {
-        label:      qsTr("Camera stream")
-        labelText:  root._info ? root._info.name : ""
-        visible:    labelText !== ""
+        label:              qsTr("Camera stream")
+        // The camera names it.
+        labelText:          root._info ? root._info.name : ""
+        labelTextFormat:    Text.PlainText
+        visible:            labelText !== ""
     }
 
+    // Frames shown: none for a stream that isn't decoded, as the thermal stream while its view is off.
     LabelledLabel {
         label:      qsTr("Frame rate")
         labelText:  root._withCamera(qsTr("%1 fps").arg(root._stats.fps.toFixed(1)),
                                      root._cameraFps > 0 ? qsTr("%1 fps").arg(root._cameraFps.toFixed(0)) : "")
+        visible:    root.stream.decoding
     }
 
     LabelledLabel {
         label:      qsTr("Dropped")
         labelText:  qsTr("%n frame(s)", "", root._stats.framesDropped)
+        visible:    root._stats.framesDropped >= 0
     }
 
     LabelledLabel {
@@ -123,13 +130,14 @@ QGCGroupBox {
     LabelledLabel {
         label:      qsTr("Jitter")
         labelText:  qsTr("%1 ms").arg(root._stats.jitterMs.toFixed(1))
-        visible:    root._stats.hasRtpStats
+        visible:    root._stats.jitterMs >= 0
     }
 
+    // Only a jitter buffer tells them.
     LabelledLabel {
         label:      qsTr("Late / duplicate packets")
         labelText:  qsTr("%1 / %2").arg(root._stats.packetsLate).arg(root._stats.packetsDuplicate)
-        visible:    root._stats.hasRtpStats
+        visible:    root._stats.packetsLate >= 0
     }
 
     LabelledLabel {

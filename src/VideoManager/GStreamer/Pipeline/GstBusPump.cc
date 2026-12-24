@@ -9,8 +9,6 @@
 #include <QtCore/QSocketNotifier>
 #endif
 
-#include "GstVideoReceiver.h"
-
 GstBusPump::GstBusPump(QObject* parent)
     : QObject(parent)
 {}
@@ -20,19 +18,14 @@ GstBusPump::~GstBusPump()
     detach();
 }
 
-bool GstBusPump::attach(GstElement* pipeline, SyncHandler syncHandler, Handler handler)
+void GstBusPump::attach(GstElement* pipeline, SyncHandler syncHandler, Handler handler)
 {
     detach();
     _bus = GStreamer::adoptBus(gst_pipeline_get_bus(GST_PIPELINE(pipeline)));
-    if (!_bus) {
-        qCCritical(GstVideoReceiverLog) << "gst_pipeline_get_bus() failed";
-        return false;
-    }
     _syncHandler = std::move(syncHandler);
     _handler = std::move(handler);
 
-    gst_bus_set_sync_handler(_bus.get(), _onSync, this,
-                             [](gpointer pump) { static_cast<GstBusPump*>(pump)->_syncReleased.release(); });
+    gst_bus_set_sync_handler(_bus.get(), _onSync, this, [](gpointer pump) { static_cast<GstBusPump*>(pump)->_syncReleased.release(); });
     _syncInstalled = true;
 
     // Readable while messages are queued, like Qt's QGstBusObserver.
@@ -46,7 +39,6 @@ bool GstBusPump::attach(GstElement* pipeline, SyncHandler syncHandler, Handler h
     (void) connect(notifier, &QSocketNotifier::activated, this, &GstBusPump::drain);
 #endif
     _notifier = notifier;
-    return true;
 }
 
 void GstBusPump::detach()
@@ -83,8 +75,7 @@ void GstBusPump::drain()
 void GstBusPump::pumpUntil(GstMessageType types, const std::function<bool()>& done, const QDeadlineTimer& deadline)
 {
     while (_bus && !done() && !deadline.hasExpired()) {
-        const GStreamer::GstMessagePtr message = GStreamer::adoptMessage(
-            gst_bus_timed_pop_filtered(_bus.get(), static_cast<GstClockTime>(deadline.remainingTimeNSecs()), types));
+        const GStreamer::GstMessagePtr message = GStreamer::adoptMessage(gst_bus_timed_pop_filtered(_bus.get(), static_cast<GstClockTime>(deadline.remainingTimeNSecs()), types));
         if (!message) {
             return;
         }

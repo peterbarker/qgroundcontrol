@@ -12,9 +12,8 @@ target_sources(
         ${CMAKE_CURRENT_SOURCE_DIR}/CommsTest.h
         ${CMAKE_CURRENT_SOURCE_DIR}/TerrainTest.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/TerrainTest.h
-        ${CMAKE_CURRENT_SOURCE_DIR}/JsonTest.h
         ${CMAKE_CURRENT_SOURCE_DIR}/StateMachineTest.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/StateMachineTest.h
 )
 
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(QGCUnitTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

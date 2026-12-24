@@ -9,17 +9,23 @@
     "apple",
     "build",
     "gstreamer",
-    "gstreamer_plugin_policy"
+    "gstreamer_plugin_policy",
+    "appimage"
   ],
   "definitions": {
     "github_repository": {
       "type": "string",
-      "description": "GitHub owner/name whose v<version> release assets are downloaded; Renovate tracks its releases",
+      "description": "GitHub owner/name whose release assets are downloaded, from the v<version> release or the entry's tag; Renovate tracks its releases",
       "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
     },
     "release_version": {
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "release_tag": {
+      "type": "string",
+      "description": "Release tag exactly as the repository names it",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$"
     },
     "sha256": {
       "type": "string",
@@ -65,7 +71,10 @@
         "ndk_version",
         "ndk_full_version",
         "java_version",
-        "cmdline_tools"
+        "cmdline_tools",
+        "cmdline_tools_sha256",
+        "openssl_version",
+        "openssl_sha256"
       ],
       "additionalProperties": false,
       "properties": {
@@ -89,6 +98,27 @@
           "pattern": "^[0-9]+$",
           "description": "Android command-line tools version"
         },
+        "cmdline_tools_sha256": {
+          "type": "object",
+          "description": "SHA256 of each host's commandlinetools-<host>-<cmdline_tools>_latest.zip; update them together with cmdline_tools",
+          "required": [
+            "linux",
+            "mac",
+            "win"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/definitions/sha256"
+            },
+            "mac": {
+              "$ref": "#/definitions/sha256"
+            },
+            "win": {
+              "$ref": "#/definitions/sha256"
+            }
+          }
+        },
         "ndk_version": {
           "type": "string",
           "pattern": "^r[0-9]+[a-z]?$",
@@ -103,6 +133,14 @@
           "type": "string",
           "pattern": "^[0-9]+$",
           "description": "Java version for Android builds"
+        },
+        "openssl_version": {
+          "$ref": "#/definitions/release_version",
+          "description": "OpenSSL release (openssl/openssl tag openssl-<version>) that cmake/modules/AndroidOpenSSL.cmake builds from source for the APK"
+        },
+        "openssl_sha256": {
+          "$ref": "#/definitions/sha256",
+          "description": "SHA256 of openssl-<openssl_version>.tar.gz; update it together with openssl_version"
         }
       }
     },
@@ -140,8 +178,6 @@
       "type": "object",
       "required": [
         "cmake_minimum_version",
-        "cmake_version",
-        "ninja_version",
         "platform_workflows"
       ],
       "additionalProperties": false,
@@ -150,16 +186,6 @@
           "type": "string",
           "pattern": "^[0-9]+\\.[0-9]+$",
           "description": "Minimum required CMake version"
-        },
-        "cmake_version": {
-          "type": "string",
-          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-          "description": "CMake version CI build jobs install with lukka/get-cmake (must be in its release catalog)"
-        },
-        "ninja_version": {
-          "type": "string",
-          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-          "description": "Ninja version CI build jobs install with lukka/get-cmake (must be in its release catalog)"
         },
         "platform_workflows": {
           "type": "string",
@@ -171,6 +197,9 @@
       "type": "object",
       "required": [
         "version",
+        "package_url",
+        "package_mirror_url",
+        "packages",
         "ca_bundle_url",
         "ca_bundle_sha256",
         "plugins",
@@ -181,44 +210,69 @@
         "version": {
           "type": "object",
           "required": [
-            "default",
             "minimum",
-            "bundled_minimum",
-            "android",
-            "ios",
-            "macos",
-            "windows"
+            "sdk"
           ],
           "additionalProperties": false,
           "properties": {
-            "default": {
-              "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
-            },
             "minimum": {
               "type": "string",
+              "description": "Oldest GStreamer QGC builds against: the floor of the system GStreamer on Linux",
               "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
             },
-            "bundled_minimum": {
-              "description": "Oldest official SDK (Windows, macOS, Android, iOS) the build can download or bundle; the system GStreamer of Linux has minimum instead.",
+            "sdk": {
               "type": "string",
+              "description": "Release of the official SDK packages that Android, iOS, macOS and Windows builds download",
               "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
-            },
+            }
+          }
+        },
+        "package_url": {
+          "type": "string",
+          "description": "Server of the official SDK packages; a package's URL is this and its path in packages",
+          "pattern": "^https://[^ ]*[^ /]$"
+        },
+        "package_mirror_url": {
+          "type": "string",
+          "description": "QGC's mirror of the SDK packages, which holds each as <platform>/<file name>",
+          "pattern": "^https://[^ ]*[^ /]$"
+        },
+        "packages": {
+          "type": "object",
+          "description": "Path of each SDK package under package_url, by its key in checksums. {version} stands for the release (version.sdk); the first directory is the platform",
+          "required": [
+            "android",
+            "ios",
+            "macos",
+            "macos_devel",
+            "windows_msvc_x64",
+            "windows_msvc_arm64"
+          ],
+          "additionalProperties": false,
+          "properties": {
             "android": {
               "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              "pattern": "^(android|ios|macos|windows)/\\{version\\}/[^ ]*[^ /]$"
             },
             "ios": {
               "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              "pattern": "^(android|ios|macos|windows)/\\{version\\}/[^ ]*[^ /]$"
             },
             "macos": {
               "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              "pattern": "^(android|ios|macos|windows)/\\{version\\}/[^ ]*[^ /]$"
             },
-            "windows": {
+            "macos_devel": {
               "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              "pattern": "^(android|ios|macos|windows)/\\{version\\}/[^ ]*[^ /]$"
+            },
+            "windows_msvc_x64": {
+              "type": "string",
+              "pattern": "^(android|ios|macos|windows)/\\{version\\}/[^ ]*[^ /]$"
+            },
+            "windows_msvc_arm64": {
+              "type": "string",
+              "pattern": "^(android|ios|macos|windows)/\\{version\\}/[^ ]*[^ /]$"
             }
           }
         },
@@ -320,7 +374,6 @@
       "type": "object",
       "description": "GStreamer plugin policy, outside the gstreamer section so its edits leave the CI SDK caches (keyed on that section) alone. cmake/GStreamer/PluginPolicy.cmake reads it at configure and install time; tools/ci/packaging/artifact_report.py reads the GPL denylist.",
       "required": [
-        "alternates",
         "bundle_required",
         "optional_decoders",
         "mock_server_debug",
@@ -328,14 +381,6 @@
       ],
       "additionalProperties": false,
       "properties": {
-        "alternates": {
-          "description": "Plugin alternate groups: within each group only one member typically ships per SDK (videoconvertscale is the 1.22 fusion of videoconvert and videoscale). '|' separates the alternates, '+' the plugins one alternate needs together: 'videoconvertscale|videoconvert+videoscale' is satisfied by videoconvertscale, or by videoconvert and videoscale. Plugin names can't contain '|' or '+'.",
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-z0-9_]+([|+][a-z0-9_]+)*$"
-          }
-        },
         "bundle_required": {
           "description": "Structural plugins every bundled GStreamer must ship: a mobile configure and the desktop install verifier fail without one (at runtime GStreamer.cc checks elements per feature, and fails only without the display core). Codec implementations (openh264, libav) are left out: a distribution bundle may ship another decode path. opengl supplies glupload/glcolorconvert for the GL zero-copy path; isomp4 and matroska are the recording muxers.",
           "type": "array",
@@ -370,6 +415,87 @@
         }
       }
     },
+    "appimage": {
+      "type": "object",
+      "description": "AppImage tools that cmake/install/CreateAppImage.cmake downloads and verifies when it packages the Linux build: <repository>'s <tool>-<processor>.AppImage asset of the release tagged <tag>",
+      "required": [
+        "linuxdeploy",
+        "appimagetool"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "linuxdeploy": {
+          "type": "object",
+          "description": "linuxdeploy release that bundles the application's runtime dependencies into the AppDir",
+          "required": [
+            "repository",
+            "tag",
+            "sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "$ref": "#/definitions/github_repository"
+            },
+            "tag": {
+              "$ref": "#/definitions/release_tag"
+            },
+            "sha256": {
+              "type": "object",
+              "description": "SHA-256 of each processor's AppImage; update together with tag",
+              "required": [
+                "x86_64",
+                "aarch64"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "aarch64": {
+                  "$ref": "#/definitions/sha256"
+                }
+              }
+            }
+          }
+        },
+        "appimagetool": {
+          "type": "object",
+          "description": "appimagetool release that builds the AppImage from the AppDir",
+          "required": [
+            "repository",
+            "tag",
+            "sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "$ref": "#/definitions/github_repository"
+            },
+            "tag": {
+              "$ref": "#/definitions/release_tag"
+            },
+            "sha256": {
+              "type": "object",
+              "description": "SHA-256 of each processor's AppImage; update together with tag",
+              "required": [
+                "x86_64",
+                "aarch64"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "aarch64": {
+                  "$ref": "#/definitions/sha256"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "analysis": {
       "type": "object",
       "additionalProperties": false,
@@ -399,9 +525,21 @@
           "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
         },
         "clang_tidy_sha256": {
-          "description": "SHA-256 of the clang-tidy manylinux x86_64 wheel",
-          "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
+          "description": "SHA-256 of the clang-tidy manylinux wheel for each machine architecture; update together with clang_tidy_version",
+          "type": "object",
+          "required": [
+            "x86_64",
+            "aarch64"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "x86_64": {
+              "$ref": "#/definitions/sha256"
+            },
+            "aarch64": {
+              "$ref": "#/definitions/sha256"
+            }
+          }
         }
       }
     },
@@ -411,12 +549,12 @@
       "required": [
         "ccache",
         "mold",
-        "sccache",
         "grype",
+        "syft",
         "packer",
         "roc",
-        "clang_build_analyzer",
-        "bloaty"
+        "uv",
+        "jdk"
       ],
       "additionalProperties": false,
       "properties": {
@@ -469,42 +607,7 @@
         },
         "mold": {
           "type": "object",
-          "description": "mold release that ccache_helper.py installs on Linux; mold publishes no digests, so they are computed from its release tarballs",
-          "required": [
-            "repository",
-            "version",
-            "sha256"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "repository": {
-              "$ref": "#/definitions/github_repository"
-            },
-            "version": {
-              "$ref": "#/definitions/release_version"
-            },
-            "sha256": {
-              "type": "object",
-              "description": "SHA-256 of each platform's release archive; update together with version",
-              "required": [
-                "x86_64",
-                "aarch64"
-              ],
-              "additionalProperties": false,
-              "properties": {
-                "x86_64": {
-                  "$ref": "#/definitions/sha256"
-                },
-                "aarch64": {
-                  "$ref": "#/definitions/sha256"
-                }
-              }
-            }
-          }
-        },
-        "sccache": {
-          "type": "object",
-          "description": "sccache release for the Linux sccache pilot (ccache_helper.py)",
+          "description": "mold release that ccache_helper.py installs on Linux",
           "required": [
             "repository",
             "version",
@@ -539,7 +642,7 @@
         },
         "grype": {
           "type": "object",
-          "description": "Grype release that install_grype.py installs for the Docker SBOM scans",
+          "description": "Grype release that install_anchore_tool.py installs for the Docker SBOM scans",
           "required": [
             "repository",
             "version",
@@ -557,15 +660,66 @@
               "type": "object",
               "description": "SHA-256 of each platform's release archive; update together with version",
               "required": [
-                "x86_64",
-                "aarch64"
+                "linux-x86_64",
+                "linux-aarch64"
               ],
               "additionalProperties": false,
               "properties": {
-                "x86_64": {
+                "linux-x86_64": {
                   "$ref": "#/definitions/sha256"
                 },
-                "aarch64": {
+                "linux-aarch64": {
+                  "$ref": "#/definitions/sha256"
+                }
+              }
+            }
+          }
+        },
+        "syft": {
+          "type": "object",
+          "description": "Syft release that install_anchore_tool.py installs for sbom-action",
+          "required": [
+            "repository",
+            "version",
+            "sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "$ref": "#/definitions/github_repository"
+            },
+            "version": {
+              "$ref": "#/definitions/release_version"
+            },
+            "sha256": {
+              "type": "object",
+              "description": "SHA-256 of each platform's release archive; update together with version",
+              "required": [
+                "linux-x86_64",
+                "linux-aarch64",
+                "darwin-x86_64",
+                "darwin-aarch64",
+                "windows-x86_64",
+                "windows-aarch64"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "linux-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "linux-aarch64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "darwin-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "darwin-aarch64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "windows-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "windows-aarch64": {
                   "$ref": "#/definitions/sha256"
                 }
               }
@@ -638,7 +792,9 @@
                 "linux-x86_64",
                 "linux-aarch64",
                 "darwin-x86_64",
-                "darwin-aarch64"
+                "darwin-aarch64",
+                "windows-x86_64",
+                "windows-aarch64"
               ],
               "additionalProperties": false,
               "properties": {
@@ -653,17 +809,22 @@
                 },
                 "darwin-aarch64": {
                   "$ref": "#/definitions/sha256"
+                },
+                "windows-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "windows-aarch64": {
+                  "$ref": "#/definitions/sha256"
                 }
               }
             }
           }
         },
-        "clang_build_analyzer": {
+        "uv": {
           "type": "object",
-          "description": "ClangBuildAnalyzer release that build_profile.py installs for build-profile.yml",
+          "description": "uv release that cmake/modules/PythonVenv.cmake downloads when the host has none; tools/pyproject.toml's required-version names it",
           "required": [
             "repository",
-            "version",
             "sha256"
           ],
           "additionalProperties": false,
@@ -671,35 +832,77 @@
             "repository": {
               "$ref": "#/definitions/github_repository"
             },
-            "version": {
-              "$ref": "#/definitions/release_version"
-            },
             "sha256": {
               "type": "object",
-              "description": "SHA-256 of the ClangBuildAnalyzer-linux (x86_64) release binary, which ships no digests; update together with version",
+              "description": "SHA-256 of each platform's release archive; update together with required-version",
               "required": [
-                "linux-x86_64"
+                "linux-x86_64",
+                "linux-aarch64",
+                "windows-x86_64",
+                "windows-aarch64",
+                "darwin-x86_64",
+                "darwin-aarch64"
               ],
               "additionalProperties": false,
               "properties": {
                 "linux-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "linux-aarch64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "windows-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "windows-aarch64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "darwin-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "darwin-aarch64": {
                   "$ref": "#/definitions/sha256"
                 }
               }
             }
           }
         },
-        "bloaty": {
+        "jdk": {
           "type": "object",
-          "description": "Bloaty commit that size_analysis.py builds from source",
+          "description": "Temurin JDK that tools/setup/install_android.py installs for Gradle; its major version is android.java_version",
           "required": [
-            "revision"
+            "repository",
+            "tag",
+            "sha256"
           ],
           "additionalProperties": false,
           "properties": {
-            "revision": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{40}$"
+            "repository": {
+              "$ref": "#/definitions/github_repository"
+            },
+            "tag": {
+              "$ref": "#/definitions/release_tag"
+            },
+            "sha256": {
+              "type": "object",
+              "description": "SHA-256 of the archive for each host of the Android NDK; update together with tag",
+              "required": [
+                "linux-x86_64",
+                "darwin-x86_64",
+                "darwin-aarch64"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "linux-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "darwin-x86_64": {
+                  "$ref": "#/definitions/sha256"
+                },
+                "darwin-aarch64": {
+                  "$ref": "#/definitions/sha256"
+                }
+              }
             }
           }
         }
